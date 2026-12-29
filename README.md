@@ -1,0 +1,1 @@
+A multiple airplay device pipe and plugin for the Mac.  Mostly CL tools for now, but gui might come.  Most help is needed in keeping ahead of Airplay breaks Apple introduces to keep free software out.
