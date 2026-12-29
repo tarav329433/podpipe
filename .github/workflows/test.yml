@@ -76,7 +76,7 @@ jobs:
           ssh -o StrictHostKeyChecking=no -o BatchMode=yes localhost true && echo "PODPIPE_SSH=1" >>"$GITHUB_ENV" || true
       - run: |
           brew install switchaudio-osx
-          (echo 'set -e; ROOT=$PWD; USR=$ROOT/engine/usr; say() { echo "$*"; }; mkdir -p $USR/bin'; sed -n '/^# --- 4/,$p' install.sh) >/tmp/part.sh
+          (echo 'set -e; ROOT=$PWD; USR=$ROOT/engine/usr; PREFIX=$ROOT/engine/usr; say() { echo "$*"; }; mkdir -p $USR/bin'; sed -n '/^# --- 4/,$p' install.sh) >/tmp/part.sh
           bash /tmp/part.sh
       - run: /usr/bin/python3 -m unittest -v tests/test_mac.py
         env:
