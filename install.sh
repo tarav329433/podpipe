@@ -4,9 +4,10 @@
 # Safe to run again, for example after changing versions.env.
 #
 # NOTES FOR EDITORS (human or SIM)
-#   Result:   engine/usr/sbin/owntone and engine/usr/bin/podtap, both run by ./pods
+#   Result:   engine/usr/sbin/owntone and engine/usr/bin/podtap, both run by ./pods,
+#             and engine/Podpipe.app, started by "./pods login on"
 #   Scratch:  build/ (downloads, sources, build/build.log). Safe to delete.
-#   Inputs:   versions.env, src/podtap.c, patches/*.patch (optional, applied to
+#   Inputs:   versions.env, src/podtap.c, app/, patches/*.patch (optional, applied to
 #             OwnTone only)
 #   Output:   the screen shows the step headings; compiler output goes to the
 #             log, and its last 20 lines are printed if something fails.
@@ -64,7 +65,7 @@ fetch() { # url sha256 file
 }
 
 # --- 1. Libraries OwnTone needs, plus SwitchAudioSource for ./pods ----------
-say "1/4 Homebrew packages (first time can take several minutes)"
+say "1/5 Homebrew packages (first time can take several minutes)"
 brew install pkgconf gettext libunistring confuse libplist libevent libgcrypt \
   json-c protobuf-c libsodium ffmpeg sqlite switchaudio-osx \
   9>&- # Homebrew can leave helpers running; they must not keep our lock
@@ -82,7 +83,7 @@ export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$SQLITE/lib/pkgconfig:$BREW/lib/pk
 # --- 2. libinotify-kqueue ----------------------------------------------------
 # OwnTone watches its library with Linux's inotify; this provides it on macOS.
 # -Wno-error: newer compilers would otherwise turn its warnings into failures
-say "2/4 libinotify-kqueue $LIBINOTIFY_VERSION"
+say "2/5 libinotify-kqueue $LIBINOTIFY_VERSION"
 fetch "https://github.com/libinotify-kqueue/libinotify-kqueue/releases/download/$LIBINOTIFY_VERSION/libinotify-$LIBINOTIFY_VERSION.tar.gz" \
   "$LIBINOTIFY_SHA256" "libinotify-$LIBINOTIFY_VERSION.tar.gz"
 tar xf "build/libinotify-$LIBINOTIFY_VERSION.tar.gz" -C build
@@ -95,7 +96,7 @@ tar xf "build/libinotify-$LIBINOTIFY_VERSION.tar.gz" -C build
 # Bonjour), no MPD, Spotify or Last.fm. patches/*.patch apply with -p1.
 # Note: an already unpacked source tree is unpacked over, not recreated. After
 # removing or changing a patch, delete build/ first.
-say "3/4 OwnTone $OWNTONE_VERSION (the AirPlay sender)"
+say "3/5 OwnTone $OWNTONE_VERSION (the AirPlay sender)"
 fetch "https://github.com/owntone/owntone-server/releases/download/$OWNTONE_VERSION/owntone-$OWNTONE_VERSION.tar.xz" \
   "$OWNTONE_SHA256" "owntone-$OWNTONE_VERSION.tar.xz"
 tar xf "build/owntone-$OWNTONE_VERSION.tar.xz" -C build
@@ -109,9 +110,28 @@ tar xf "build/owntone-$OWNTONE_VERSION.tar.xz" -C build
 # --- 4. podtap ---------------------------------------------------------------
 # CFLAGS and LDFLAGS are unset so the Homebrew paths above do not leak in: it
 # needs only Apple's frameworks
-say "4/4 podtap (captures BlackHole)"
+say "4/5 podtap (captures BlackHole)"
 mkdir -p "$PREFIX/bin"
-env -u CFLAGS -u LDFLAGS cc -O2 -Wall -o "$PREFIX/bin/podtap" src/podtap.c -framework AudioToolbox -framework CoreFoundation
+env -u CFLAGS -u LDFLAGS cc -O2 -Wall -o "$PREFIX/bin/podtap" src/podtap.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
+
+# --- 5. Podpipe.app ----------------------------------------------------------
+# macOS ties permissions to the exact build, so build it again only when its
+# source has changed. The checksum of the source is kept next to it.
+say "5/5 Podpipe.app (menu bar)"
+APP="$ROOT/engine/Podpipe.app"
+SOURCE_SUM="$(cat app/Podpipe.swift app/Info.plist | shasum -a 256)"
+if [ -d "$APP" ] && [ "$(cat engine/app.sum 2>/dev/null)" = "$SOURCE_SUM" ]; then
+  echo "Unchanged."
+else
+  rm -rf "$APP"
+  mkdir -p "$APP/Contents/MacOS"
+  cp app/Info.plist "$APP/Contents/Info.plist"
+  env -u CFLAGS -u LDFLAGS swiftc -O -o "$APP/Contents/MacOS/Podpipe" app/Podpipe.swift
+  codesign --force --sign - "$APP" # Ad hoc: for this Mac only, no Apple account
+  echo "$SOURCE_SUM" >engine/app.sum
+  # If it is in the menu bar now, replace the running copy
+  launchctl kickstart -k "gui/$(id -u)/io.github.tarav329433.podpipe" 2>/dev/null || true
+fi
 
 chmod +x pods
 say "Built. Next: ./pods list"

@@ -8,12 +8,19 @@
   ./pods off               stop, and put the Mac's sound output back
   ./pods vol 30            set the volume of every chosen speaker (0-100)
   ./pods vol 30 Kitchen    set one speaker
+  ./pods login on          put podpipe in the menu bar, now and at every login
+  ./pods login play        the same, and start sending whenever that app starts
+  ./pods login off         undo that
   ./pods status            show what is running
   ./pods log               show the last engine messages
 
 For scripts: list and status take --json. The exit status is 0 only if the
 command worked on every chosen speaker. Executable files hooks/after-on and
-hooks/after-off run after those commands.
+hooks/after-off run after those commands, and hooks/after-volume runs with the new
+volume (0-100) after the Mac's volume slider moves.
+
+While sound is being sent, the Mac's volume keys and slider set the speakers.
+Over SSH, "on" needs the menu bar app: run ./pods login on once.
 
 Commands that change something take turns: a second one waits for the first, up
 to PODS_WAIT seconds (default 120), then exits with status 75. off does not wait
@@ -32,8 +39,20 @@ for tone or on to finish; it interrupts them. status and log never wait.
 #
 #   any Mac app -> BlackHole 2ch -> podtap -> pipe -> OwnTone -> HomePods
 #
-#   There is no resident Python process. Each command does its work and exits;
-#   the two children outlive it. State between commands is kept in files.
+#   Each command does its work and exits; the two children outlive it. State
+#   between commands is kept in files. Two hidden commands do stay running:
+#     _follow  fed by podtap: turns slider moves into speaker volumes. Ends when
+#              podtap does
+#     _agent   child of the menu bar app: runs commands on behalf of others. Ends
+#              when the app does
+#
+# THE MENU BAR APP AND WHY COMMANDS GO THROUGH IT
+#   macOS gives microphone access (which BlackHole counts as) to an app and what
+#   it starts. A process started by SSH has no app behind it, so it gets silence
+#   and no question is ever asked. So when Podpipe.app (app/Podpipe.swift) is
+#   running, the commands in VIA_APP are passed to its _agent over a socket and
+#   run there, with their output still going to the caller's terminal. Without
+#   the app they run directly, which works from Terminal.
 #
 # FILES (paths are relative to this folder; none of these are in git)
 #   .pods.lock              the lock; also names its holder. install.sh uses it
@@ -43,11 +62,16 @@ for tone or on to finish; it interrupts them. status and log never wait.
 #                                       "pick 3" means what the user saw
 #                             buffer_ms delay before sound starts (default 2250)
 #                             loglevel  OwnTone log level
+#                             play_at_login  true after "login play"
 #   speakers.conf           optional extra OwnTone config, appended verbatim
 #   engine/owntone.conf     generated at every engine start; do not edit
 #   engine/library/mac      the named pipe
 #   engine/*.pid            process ids of the two children
 #   engine/previous-output  the Mac's sound output before "on", for "off"
+#   engine/previous-volume  the same for BlackHole's own volume slider
+#   engine/agent.sock       where the app's _agent listens
+#   engine/Podpipe.app      the menu bar app, built by install.sh
+#   ~/Library/LaunchAgents/io.github.tarav329433.podpipe.plist   starts it at login
 #   engine/owntone.log, engine/owntone.out, engine/podtap.log
 #
 # RULES TO KEEP
@@ -74,11 +98,14 @@ import fcntl
 import getpass
 import json
 import os
+import plistlib
+import select as poller  # The name "select" is a function below
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -99,7 +126,13 @@ SETTINGS = os.path.join(ROOT, "settings.json")
 ENGINE_PID = os.path.join(ENGINE, "owntone.pid")
 CAPTURE_PID = os.path.join(ENGINE, "podtap.pid")
 PREVIOUS = os.path.join(ENGINE, "previous-output")
+PREVIOUS_VOLUME = os.path.join(ENGINE, "previous-volume")
 LOCK = os.path.join(ROOT, ".pods.lock")
+SOCKET = os.path.join(ENGINE, "agent.sock")
+APP = os.path.join(ENGINE, "Podpipe.app")
+# Must match CFBundleIdentifier in app/Info.plist
+LABEL = "io.github.tarav329433.podpipe"
+LAUNCH_AGENT = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LABEL)
 
 # --- Fixed values ------------------------------------------------------------
 # Not OwnTone's usual 3689: the Music app can use that for Home Sharing.
@@ -112,7 +145,10 @@ API = "http://127.0.0.1:%d/api/" % PORT
 BLACKHOLE = "BlackHole 2ch"
 BLACKHOLE_UID = "BlackHole2ch_UID"
 # Commands that change nothing, and so run without the lock
-UNLOCKED = {"status", "log"}
+# (_follow changes speaker volumes, but nothing that is saved)
+UNLOCKED = {"status", "log", "_follow", "_agent"}
+# Commands that start processes or need the app's permissions
+VIA_APP = {"list", "tone", "on", "off"}
 # Exit status when the lock stayed busy (EX_TEMPFAIL: "try again later")
 BUSY = 75
 # Volume (0-100) for a speaker chosen for the first time. Deliberately low
@@ -312,8 +348,10 @@ def running(pidfile, name):
     return pid
 
 
-def spawn(command, pidfile, log):
+def spawn(command, pidfile, log, stdout=None):
     """Start a child that outlives this command, and record its pid.
+
+    stdout is a file to use instead of the log for its normal output.
 
     Output is appended to log. start_new_session keeps Ctrl-C and closing the
     Terminal window's process group from stopping it.
@@ -322,8 +360,8 @@ def spawn(command, pidfile, log):
     # no later command knows about
     with signals_held():
         with open(log, "a") as out:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                       start_new_session=True)
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                       stdout=stdout or out, stderr=out, start_new_session=True)
         with open(pidfile, "w") as f:
             f.write(str(process.pid))
     return process
@@ -425,7 +463,7 @@ def discover(wanted=None, seconds=12):
     return speakers()
 
 
-def chosen():
+def chosen(seconds=12):
     """The chosen speakers that are on the network now.
 
     Missing ones are reported and skipped; exits only if none are found.
@@ -434,7 +472,7 @@ def chosen():
     if not picks:
         fail("no speakers chosen yet. Run ./pods list, then ./pods pick 1 2 3 ...")
     ids = {p["id"] for p in picks}
-    found = [o for o in discover(ids) if o["id"] in ids]
+    found = [o for o in discover(ids, seconds) if o["id"] in ids]
     for p in picks:
         if p["id"] not in {o["id"] for o in found}:
             print("  not found on the network: %s" % p["name"])
@@ -476,9 +514,11 @@ def saved_volumes():
 
 
 def remember_volumes():
-    """Keep changes made by touch or Siri while playing."""
+    """Keep changes made by the slider, touch or Siri while playing."""
     values = settings()
     now = {o["id"]: o["volume"] for o in speakers() if o["selected"]}
+    if not any(now.values()):
+        return  # Muted. Starting silent next time would look like a fault
     for p in values["speakers"]:
         p["volume"] = now.get(p["id"], p.get("volume", FIRST_VOLUME))
     save(values)
@@ -508,12 +548,96 @@ def feed(*args):
     stop(CAPTURE_PID, "bin/podtap")
     api("PUT", "player/stop")
     open(CAPTURE_LOG, "w").close()
-    process = spawn([os.path.join(USR, "bin/podtap")] + list(args) + [FIFO], CAPTURE_PID, CAPTURE_LOG)
+    # podtap's normal output goes to _follow, which ends when podtap does
+    with open(CAPTURE_LOG, "a") as log:
+        follower = subprocess.Popen([sys.executable, os.path.join(ROOT, "pods"), "_follow"],
+                                    stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True)
+    with follower.stdin as out:
+        process = spawn([os.path.join(USR, "bin/podtap")] + list(args) + [FIFO], CAPTURE_PID, CAPTURE_LOG, out)
     time.sleep(1)
     if process.poll() is not None:
         with open(CAPTURE_LOG) as f:
             print(f.read().strip())
         fail("audio capture did not start.")
+
+
+# --- Mac volume slider -----------------------------------------------------
+# While BlackHole is the output, the Mac's slider is BlackHole's. It stands for
+# the loudest speaker; the others keep their level relative to it.
+
+def slider(value=None):
+    """BlackHole's (slider 0-1, muted), after setting and unmuting it if given.
+
+    None if there is no such control; everything else still works then.
+    """
+    command = [os.path.join(USR, "bin/podtap"), "--volume", BLACKHOLE_UID]
+    if value is not None:
+        command.append("%.4f" % value)
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            universal_newlines=True)
+    if result.returncode:
+        return None
+    return parse_slider(result.stdout)
+
+
+def parse_slider(text):
+    """The last complete line of podtap's volume output, as (slider, muted)."""
+    position, muted = text.rpartition("\n")[0].rpartition("\n")[2].split()
+    return float(position), muted == "1"
+
+
+def cmd__follow(args):
+    """Hidden. Apply slider moves, read from podtap on stdin, to the speakers.
+
+    Speakers can also be changed one at a time, by touch, Siri or "pods vol", and
+    that must survive the next slider move. So "mix" holds each speaker's level
+    relative to the slider, and is corrected whenever a speaker is found at a
+    level that was not set here.
+    """
+    mix, applied, master, announced = {}, {}, None, None
+    text = ""
+    while True:
+        # Half a second without a move means it has settled: time for the hook
+        if not poller.select([0], [], [], 0.5)[0]:
+            if master != announced:
+                announced = master
+                hook("after-volume", str(master))
+            continue
+        data = os.read(0, 65536).decode()
+        if not data:
+            return
+        text += data
+        if "\n" not in text:
+            continue
+        position, muted = parse_slider(text)
+        text = text.rpartition("\n")[2]
+        target = 0 if muted else round(position * 100)
+        try:
+            now = {o["id"]: o["volume"] for o in speakers() if o["selected"]}
+            if not now:
+                continue
+            if max(now.values()) == target:
+                # Already there: "on" or "vol" set the speakers, then the slider
+                if target:
+                    mix = {i: v / target for i, v in now.items()}
+                applied = now
+            else:
+                for i, v in now.items():
+                    if i not in mix or (v != applied.get(i) and master):
+                        mix[i] = v / master if master else 1
+                    level = round(mix[i] * target)
+                    # Rounding must not silence a quiet speaker
+                    level = max(min(level, 100), 1 if target and mix[i] else 0)
+                    if level != v:
+                        api("PUT", "outputs/" + i, {"volume": level})
+                    applied[i] = level
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            print("pods: could not set the speakers' volume: %s" % e, file=sys.stderr, flush=True)
+            continue
+        if master is None:
+            announced = target  # The position at the start is not a move
+        master = target
+        time.sleep(0.05)  # A drag sends many moves; the next read takes the latest
 
 
 # --- Mac sound output ------------------------------------------------------
@@ -534,7 +658,11 @@ def switcher(*args):
 
 
 def restore_output():
-    """Undo the output switch made by "on", if there was one."""
+    """Undo what "on" did to the output and to BlackHole's volume, if anything."""
+    if os.path.exists(PREVIOUS_VOLUME):
+        with open(PREVIOUS_VOLUME) as f:
+            slider(float(f.read()))
+        os.remove(PREVIOUS_VOLUME)
     if not os.path.exists(PREVIOUS):
         return
     with open(PREVIOUS) as f:
@@ -549,8 +677,8 @@ def restore_output():
     os.remove(PREVIOUS)
 
 
-def hook(name):
-    """Run hooks/<name> if it is executable. Its exit status is ignored.
+def hook(name, *args):
+    """Run hooks/<name> <args> if it is executable. Its exit status is ignored.
 
     Releases the lock first, because a hook may itself run ./pods. So this must
     be the last thing a command does, apart from choosing its exit status.
@@ -558,7 +686,125 @@ def hook(name):
     release_lock()
     path = os.path.join(ROOT, "hooks", name)
     if os.access(path, os.X_OK):
-        subprocess.run([path], cwd=ROOT)
+        subprocess.run([path] + list(args), cwd=ROOT, stdin=subprocess.DEVNULL)
+
+
+# --- Menu bar app ----------------------------------------------------------
+
+def agent_socket():
+    """A connection to the app's _agent, or None if the app is not running."""
+    s = socket.socket(socket.AF_UNIX)
+    here = os.getcwd()
+    try:
+        # Socket paths are limited to about 100 characters, so use a short one
+        os.chdir(ENGINE)
+        s.connect(os.path.basename(SOCKET))
+        return s
+    except (FileNotFoundError, ConnectionRefusedError):
+        s.close()
+        return None
+    finally:
+        os.chdir(here)
+
+
+def ask_agent(args):
+    """Have the app run "pods <args>". Returns its exit status, or None if no app.
+
+    The request is one JSON object, sent together with our stdout and stderr, so
+    output goes straight to our terminal. The reply is the exit status as text.
+    Closing our side of the connection asks for the command to be interrupted.
+    """
+    s = agent_socket()
+    if s is None:
+        return None
+    sys.stdout.flush()
+    request = json.dumps({"args": args, "wait": os.environ.get("PODS_WAIT")}).encode()
+    socket.send_fds(s, [request], [1, 2])
+    try:
+        reply = s.recv(16)
+    except KeyboardInterrupt:
+        s.shutdown(socket.SHUT_WR)
+        reply = s.recv(16)  # Let it clean up before we return to the prompt
+    if not reply:
+        fail("the menu bar app stopped before the command finished.")
+    return int(reply)
+
+
+def cmd__agent(args):
+    """Hidden. Run commands for ask_agent until stdin closes: the app has gone.
+
+    Only this user can connect, and only commands in VIA_APP are accepted.
+    """
+    other = agent_socket()
+    if other:
+        fail("another copy of the app is already running.")
+    os.chdir(ENGINE)
+    name = os.path.basename(SOCKET)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(name)
+    server = socket.socket(socket.AF_UNIX)
+    old = os.umask(0o177)
+    server.bind(name)
+    os.umask(old)
+    server.listen(16)
+
+    def serve(s):
+        with s:
+            data, files, _, _ = socket.recv_fds(s, 65536, 2)
+            try:
+                request = json.loads(data)
+                if len(files) != 2 or request["args"][0] not in VIA_APP:
+                    return
+                # PODS_DIRECT: run it there, rather than ask the app again
+                env = dict(os.environ, PODS_DIRECT="1")
+                if request.get("wait"):
+                    env["PODS_WAIT"] = request["wait"]
+                process = subprocess.Popen([sys.executable, os.path.join(ROOT, "pods")] + request["args"],
+                                           cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                           stdout=files[0], stderr=files[1])
+            except (ValueError, KeyError, IndexError, TypeError):
+                return
+            finally:
+                for f in files:
+                    os.close(f)
+            asked = False
+            while process.poll() is None:
+                if asked:
+                    process.wait()
+                elif poller.select([s], [], [], 0.05)[0]:
+                    asked = True  # Ctrl-C there, or the SSH connection dropped
+                    process.terminate()
+            code = process.returncode
+            with contextlib.suppress(OSError):
+                s.sendall(str(code if code >= 0 else 128 - code).encode())
+
+    while True:
+        ready = poller.select([0, server], [], [])[0]
+        if 0 in ready and not os.read(0, 1024):
+            os.remove(name)
+            os._exit(0)  # Without waiting for commands that are still running
+        if server in ready:
+            threading.Thread(target=serve, args=(server.accept()[0],), daemon=True).start()
+
+
+def launchctl(*args):
+    """Run launchctl. True if it succeeded."""
+    return subprocess.run(["launchctl"] + list(args), stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def login_state():
+    """"off", "on" or "play"."""
+    if not os.path.exists(LAUNCH_AGENT):
+        return "off"
+    return "play" if settings().get("play_at_login") else "on"
+
+
+def app_running():
+    s = agent_socket()
+    if s:
+        s.close()  # The agent ignores a connection that asks for nothing
+    return s is not None
 
 
 # --- Commands --------------------------------------------------------------
@@ -650,8 +896,10 @@ def cmd_tone(args):
         sys.exit(1)
 
 
-def cmd_on(args):
+def cmd_on(args, seconds=12):
     """Send the Mac's sound to the chosen speakers.
+
+    seconds: how long to look for speakers that have not appeared yet.
 
     Order matters: engine, speakers, capture, and only then switch the Mac's
     output. A failure before the last step leaves the Mac's sound as it was.
@@ -659,7 +907,15 @@ def cmd_on(args):
     if switcher("-a", "-t", "input")[1].splitlines().count(BLACKHOLE) == 0:
         fail('the audio device "%s" is missing.' % BLACKHOLE)
     start_engine()
-    outputs = select(chosen())
+    outputs = select(chosen(seconds))
+    # The slider takes the level of the loudest speaker, so nothing jumps
+    before = slider()
+    if before:
+        if not os.path.exists(PREVIOUS_VOLUME):
+            with open(PREVIOUS_VOLUME, "w") as f:
+                f.write(str(before[0]))
+        volumes = saved_volumes()
+        slider(max(volumes[o["id"]] for o in outputs) / 100)
     feed("--device", BLACKHOLE_UID)
     current = switcher("-c", "-t", "output")[1]
     if current != BLACKHOLE:
@@ -705,11 +961,85 @@ def cmd_vol(args):
     for p in picks:
         p["volume"] = int(args[0])
     save(values)
-    live = {o["id"] for o in speakers()} if running(ENGINE_PID, "sbin/owntone") else set()
+    live = {o["id"]: o for o in speakers()} if running(ENGINE_PID, "sbin/owntone") else {}
     for p in picks:
         if p["id"] in live:
             api("PUT", "outputs/" + p["id"], {"volume": p["volume"]})
+            live[p["id"]]["volume"] = p["volume"]
         print("  %-28s volume %d" % (p["name"], p["volume"]))
+    # Bring the Mac's slider along. It must come after the speakers: see _follow
+    playing = [o["volume"] for o in live.values() if o["selected"]]
+    if playing and os.path.exists(PREVIOUS_VOLUME) and running(CAPTURE_PID, "bin/podtap"):
+        slider(max(playing) / 100)
+
+
+def cmd_login(args):
+    """Start the menu bar app at login, or stop doing so, or show which."""
+    if args not in ([], ["on"], ["play"], ["off"]):
+        fail("use: ./pods login on, ./pods login play, or ./pods login off")
+    domain = "gui/%d" % os.getuid()
+    service = domain + "/" + LABEL
+    if args == ["off"]:
+        launchctl("bootout", service)
+        if os.path.exists(LAUNCH_AGENT):
+            os.remove(LAUNCH_AGENT)
+        save(dict(settings(), play_at_login=False))
+    elif args:
+        program = os.path.join(APP, "Contents/MacOS/Podpipe")
+        if not os.path.exists(program):
+            fail("the menu bar app is not built yet. Run ./install.sh first.")
+        save(dict(settings(), play_at_login=args == ["play"]))
+        # launchd gives a very short PATH, without Homebrew. PODS_ settings in
+        # force now stay in force for the app
+        env = {k: v for k, v in os.environ.items() if k == "PATH" or k.startswith("PODS_")}
+        env.pop("PODS_DIRECT", None)
+        plist = plistlib.dumps({
+            "Label": LABEL,
+            "ProgramArguments": [program],
+            "AssociatedBundleIdentifiers": LABEL,
+            "EnvironmentVariables": env,
+            "RunAtLoad": True,
+            "KeepAlive": {"SuccessfulExit": False},  # After a crash, not after Quit
+            "LimitLoadToSessionType": "Aqua",  # Only where there is a menu bar
+            "ProcessType": "Interactive",
+            "StandardErrorPath": os.path.join(ENGINE, "app.log"),
+        })
+        # The app itself runs this command for its "at login" menu item. It must
+        # not be restarted then
+        if not app_running():
+            launchctl("bootout", service)
+            os.makedirs(os.path.dirname(LAUNCH_AGENT), exist_ok=True)
+            with open(LAUNCH_AGENT, "wb") as f:
+                f.write(plist)
+            launchctl("enable", service)
+            # bootout finishes in the background, and bootstrap fails until then
+            for _ in range(50):
+                if launchctl("bootstrap", domain, LAUNCH_AGENT):
+                    break
+                time.sleep(0.2)
+            for _ in range(50):
+                if app_running():
+                    break
+                time.sleep(0.2)
+            else:
+                fail("it will start at the next login, but could not start now. That is normal if "
+                     "nobody is logged in at the Mac's screen.")
+    state = login_state()
+    print("at login: %s" % {"off": "nothing starts", "on": "the menu bar app starts",
+                            "play": "the menu bar app starts, and starts sending"}[state])
+    print("app:      %s" % ("running" if app_running() else "not running"))
+    if args in (["on"], ["play"]):
+        print("If macOS asks about the microphone or the local network, on the Mac's own screen, allow it.")
+
+
+def cmd__resume(args):
+    """Hidden. What the app does when it starts, which is usually at login."""
+    if running(CAPTURE_PID, "bin/podtap"):
+        return  # The app was restarted while sound was being sent
+    # Shut down while sending? Then the Mac still points at BlackHole: silence
+    restore_output()
+    if settings().get("play_at_login"):
+        cmd_on([], seconds=60)  # Wi-Fi may need a while
 
 
 def cmd_status(args):
@@ -721,6 +1051,8 @@ def cmd_status(args):
         "player": api("GET", "player")["state"] if engine else "stop",
         "speakers": [{"id": o["id"], "name": o["name"], "volume": o["volume"]}
                      for o in (speakers() if engine else []) if o["selected"]],
+        "app": app_running(),
+        "login": login_state(),
     }
     if "--json" in args:
         print(json.dumps(state, indent=2, ensure_ascii=False))
@@ -728,6 +1060,7 @@ def cmd_status(args):
     print("engine:  %s" % ("running" if engine else "stopped"))
     print("capture: %s" % ("running" if state["capture"] else "stopped"))
     print("player:  %s" % state["player"])
+    print("app:     %s" % ("running" if state["app"] else "not running"))
     for o in state["speakers"]:
         print("  %-28s volume %d" % (o["name"], o["volume"]))
     if state["capture"]:
@@ -737,7 +1070,7 @@ def cmd_status(args):
 
 def show_log(lines=40):
     """Print the last lines of each non-empty log."""
-    for path in (LOG, os.path.join(ENGINE, "owntone.out"), CAPTURE_LOG):
+    for path in (LOG, os.path.join(ENGINE, "owntone.out"), CAPTURE_LOG, os.path.join(ENGINE, "app.log")):
         if os.path.exists(path) and os.path.getsize(path):
             print("--- %s" % os.path.relpath(path, ROOT))
             with open(path, errors="replace") as f:
@@ -761,6 +1094,13 @@ def main():
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
+        if command in VIA_APP and not os.environ.get("PODS_DIRECT"):
+            status = ask_agent(sys.argv[1:])
+            if status is not None:
+                sys.exit(status)
+            if command == "on" and os.environ.get("SSH_CONNECTION"):
+                fail("over SSH this needs the menu bar app, or macOS records only silence. "
+                     "Run ./pods login on once, with someone logged in at the Mac.")
         if command not in UNLOCKED:
             take_lock(command)
         handler(sys.argv[2:])

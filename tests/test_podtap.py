@@ -20,7 +20,7 @@ RATE = 44100
 def compile_podtap(target):
     command = ["cc", "-O2", "-Wall", "-Werror", "-o", target, os.path.join(REPO, "src/podtap.c")]
     if sys.platform == "darwin":
-        command += ["-framework", "AudioToolbox", "-framework", "CoreFoundation"]
+        command += ["-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "CoreFoundation"]
     else:
         command += ["-lm"]
     subprocess.run(command, check=True)

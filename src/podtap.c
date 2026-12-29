@@ -3,6 +3,8 @@
  *
  *   podtap --device <UID> <fifo>   capture a Core Audio input device (macOS only)
  *   podtap --tone <fifo>           play a quiet repeating chime, in real time
+ *   podtap --volume <UID>          print the device's volume slider (macOS only)
+ *   podtap --volume <UID> <0..1>   set the slider, and unmute
  *
  * WHERE IT FITS
  *
@@ -18,6 +20,9 @@
  *     in the CONFIG template in ./pods (pipe_sample_rate, pipe_bits_per_sample).
  *   - ./pods finds the running process by looking for "bin/podtap" in its
  *     command line, so keep the binary's name and location.
+ *   - While capturing, stdout gets one line now and one each time the slider or
+ *     mute changes: "<slider 0..1> <muted 0 or 1>". --volume prints the same.
+ *     cmd__follow in ./pods reads these and sets the speakers.
  *   - Messages go to stderr. ./pods saves them in engine/podtap.log, shows them
  *     if podtap dies within 1 s of starting, and includes them in ./pods log.
  *     An empty log means nothing went wrong.
@@ -27,6 +32,15 @@
  *   Everything reaches the pipe through put(), which blocks. OwnTone therefore
  *   sets the pace. If it pauses, the capture stalls and Core Audio discards
  *   input. If it closes the pipe, put() waits for it to be opened again.
+ *
+ * THE VOLUME SLIDER
+ *
+ *   While BlackHole is the Mac's output, the volume keys and slider are its. It
+ *   applies them to the sound it hands us (64 dB from top to bottom), which would
+ *   reach the speakers one buffer, about 2 s, late and on top of the speakers'
+ *   own volume. So we undo it here and let ./pods set the speakers instead. The
+ *   sound is 32-bit float until after that, so quiet settings lose nothing.
+ *   At the very bottom, or muted, BlackHole hands over silence: nothing to undo.
  *
  * BUILD
  *
@@ -176,7 +190,9 @@ static void run_tone(void)
 // on_input(). Core Audio converts the device's own format to the one asked for.
 #ifdef __APPLE__
 #include <AudioToolbox/AudioToolbox.h>
+#include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <stdatomic.h>
 
 // About 23 ms per buffer and 0.37 s in total: room to ride out a short stall
 // in the pipe without losing input
@@ -192,6 +208,105 @@ static void check(OSStatus err, const char *what)
   exit(1);
 }
 
+// --- The device's volume slider
+
+static AudioObjectID find_device(const char *uid)
+{
+  AudioObjectPropertyAddress address = { kAudioHardwarePropertyTranslateUIDToDevice,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+  CFStringRef cfuid = CFStringCreateWithCString(NULL, uid, kCFStringEncodingUTF8);
+  AudioObjectID device = kAudioObjectUnknown;
+  UInt32 size = sizeof(device);
+
+  if (cfuid == NULL)
+    return kAudioObjectUnknown;
+  AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, sizeof(cfuid), &cfuid, &size, &device);
+  CFRelease(cfuid);
+  return device;
+}
+
+static AudioObjectPropertyAddress output_property(AudioObjectPropertySelector selector)
+{
+  AudioObjectPropertyAddress address = { selector, kAudioObjectPropertyScopeOutput,
+    kAudioObjectPropertyElementMain };
+  return address;
+}
+
+// Read one 4-byte value. Returns 0 if the device does not have it
+static int read_property(AudioObjectID device, AudioObjectPropertySelector selector, void *value)
+{
+  AudioObjectPropertyAddress address = output_property(selector);
+  UInt32 size = 4;
+  return AudioObjectHasProperty(device, &address) &&
+         AudioObjectGetPropertyData(device, &address, 0, NULL, &size, value) == noErr;
+}
+
+// What the device multiplies the sound by, 0..1. Written by the listener,
+// read by the capture callback
+static _Atomic float device_gain = 1;
+
+// Print the slider's position and note its effect. Returns 0 if it has none
+static int read_volume(AudioObjectID device)
+{
+  Float32 slider, decibels;
+  UInt32 muted = 0;
+
+  if (!read_property(device, kAudioDevicePropertyVolumeScalar, &slider) ||
+      !read_property(device, kAudioDevicePropertyVolumeDecibels, &decibels))
+    return 0;
+  read_property(device, kAudioDevicePropertyMute, &muted);
+  atomic_store(&device_gain, slider > 0 ? powf(10, decibels / 20) : 0);
+  printf("%.4f %d\n", slider, muted != 0);
+  fflush(stdout);
+  return 1;
+}
+
+// Called by Core Audio on a thread of its own when the slider or mute changes
+static OSStatus on_volume(AudioObjectID device, UInt32 n, const AudioObjectPropertyAddress *changed, void *user)
+{
+  (void)n; (void)changed; (void)user;
+  read_volume(device);
+  return noErr;
+}
+
+static int volume_command(const char *uid, const char *value)
+{
+  AudioObjectID device = find_device(uid);
+
+  if (device != kAudioObjectUnknown && value != NULL)
+    {
+      Float32 slider = strtof(value, NULL);
+      UInt32 muted = 0;
+      AudioObjectPropertyAddress volume = output_property(kAudioDevicePropertyVolumeScalar);
+      AudioObjectPropertyAddress mute = output_property(kAudioDevicePropertyMute);
+      AudioObjectSetPropertyData(device, &volume, 0, NULL, sizeof(slider), &slider);
+      AudioObjectSetPropertyData(device, &mute, 0, NULL, sizeof(muted), &muted);
+    }
+  if (device != kAudioObjectUnknown && read_volume(device))
+    return 0;
+  fprintf(stderr, "podtap: %s has no volume control\n", uid);
+  return 1;
+}
+
+// How much to multiply captured sound by to undo the slider.
+//
+// The slider may have moved after this sound passed through the device. Undoing
+// a lower setting than the one that was used would make a loud burst, so use the
+// highest setting seen in longer than sound can wait in our buffers. The worst
+// that can happen is half a second slightly too quiet.
+static float undo_gain(void)
+{
+  enum { HISTORY = NUM_BUFFERS + 4 }; // One entry per buffer
+  static float seen[HISTORY];
+  static unsigned next;
+  float highest = 0;
+
+  seen[next++ % HISTORY] = atomic_load(&device_gain);
+  for (int i = 0; i < HISTORY; i++)
+    highest = fmaxf(highest, seen[i]);
+  return highest > 0 ? 1 / highest : 1;
+}
+
 // Called by Core Audio on its own thread each time a buffer is full. It sends
 // the audio on and gives the buffer back to the queue. The signature is fixed
 // by AudioQueueNewInput, hence the unused parameters.
@@ -203,8 +318,11 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
   // with no error, which looks exactly like a working capture
   static UInt64 frames;
   static int warned, heard; // heard: any non-zero sample seen so far
-  const int16_t *s = buf->mAudioData;
-  UInt32 count = buf->mAudioDataByteSize / sizeof(int16_t);
+  static int no_undo;
+  static int16_t out[BUFFER_FRAMES * CHANNELS];
+  const float *s = buf->mAudioData;
+  UInt32 count = buf->mAudioDataByteSize / sizeof(float);
+  float undo = undo_gain(), peak = 0;
 
   (void)user; (void)ts; (void)npackets; (void)desc;
 
@@ -218,7 +336,21 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
       warned = 1;
     }
 
-  put(buf->mAudioData, buf->mAudioDataByteSize);
+  for (UInt32 i = 0; i < count; i++)
+    peak = fmaxf(peak, fabsf(s[i]));
+  // Full scale is 1. Far beyond it means the device did not lower the sound, so
+  // there was nothing to undo: another BlackHole version, perhaps. Never blast
+  if (!no_undo && peak * undo > 2)
+    {
+      fprintf(stderr, "podtap: the volume slider does not change the captured sound; leaving it as it is.\n");
+      no_undo = 1;
+    }
+  if (no_undo)
+    undo = 1;
+  for (UInt32 i = 0; i < count; i++)
+    out[i] = (int16_t)lrintf(fminf(fmaxf(s[i] * undo * 32768, -32768), 32767));
+
+  put(out, count * sizeof(int16_t));
   AudioQueueEnqueueBuffer(queue, buf, 0, NULL);
 }
 
@@ -226,16 +358,17 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
 // unlike its number). Only this device is opened. Never returns.
 static void run_device(const char *uid)
 {
-  // Must describe the same format as RATE, CHANNELS and int16_t above
+  // The rate and channels of the pipe, but in float: see THE VOLUME SLIDER
+  enum { FLOAT_FRAME = CHANNELS * sizeof(float) };
   AudioStreamBasicDescription fmt = {
     .mSampleRate = RATE,
     .mFormatID = kAudioFormatLinearPCM,
-    .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-    .mBytesPerPacket = FRAME_BYTES,
+    .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
+    .mBytesPerPacket = FLOAT_FRAME,
     .mFramesPerPacket = 1,
-    .mBytesPerFrame = FRAME_BYTES,
+    .mBytesPerFrame = FLOAT_FRAME,
     .mChannelsPerFrame = CHANNELS,
-    .mBitsPerChannel = 16,
+    .mBitsPerChannel = 32,
   };
   AudioQueueRef queue;
   CFStringRef cfuid = CFStringCreateWithCString(NULL, uid, kCFStringEncodingUTF8);
@@ -246,6 +379,17 @@ static void run_device(const char *uid)
       exit(1);
     }
 
+  // Before the capture starts, so that its first buffer is already right
+  AudioObjectID device = find_device(uid);
+  if (device != kAudioObjectUnknown && read_volume(device))
+    {
+      AudioObjectPropertyAddress volume = output_property(kAudioDevicePropertyVolumeScalar);
+      AudioObjectPropertyAddress mute = output_property(kAudioDevicePropertyMute);
+      check(AudioObjectAddPropertyListener(device, &volume, on_volume, NULL), "watching the volume");
+      if (AudioObjectHasProperty(device, &mute))
+        check(AudioObjectAddPropertyListener(device, &mute, on_volume, NULL), "watching mute");
+    }
+
   // NULL run loop: callbacks arrive on the queue's own thread
   check(AudioQueueNewInput(&fmt, on_input, NULL, NULL, NULL, 0, &queue), "AudioQueueNewInput");
   check(AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &cfuid, sizeof(cfuid)),
@@ -253,7 +397,7 @@ static void run_device(const char *uid)
   for (int i = 0; i < NUM_BUFFERS; i++)
     {
       AudioQueueBufferRef buf;
-      check(AudioQueueAllocateBuffer(queue, BUFFER_FRAMES * FRAME_BYTES, &buf), "AudioQueueAllocateBuffer");
+      check(AudioQueueAllocateBuffer(queue, BUFFER_FRAMES * FLOAT_FRAME, &buf), "AudioQueueAllocateBuffer");
       check(AudioQueueEnqueueBuffer(queue, buf, 0, NULL), "AudioQueueEnqueueBuffer");
     }
   check(AudioQueueStart(queue, NULL), "AudioQueueStart");
@@ -268,12 +412,22 @@ static void run_device(const char *uid)
   fprintf(stderr, "podtap: capturing '%s' needs macOS\n", uid);
   exit(1);
 }
+
+static int volume_command(const char *uid, const char *value)
+{
+  (void)value;
+  fprintf(stderr, "podtap: the volume of '%s' needs macOS\n", uid);
+  return 1;
+}
 #endif
 
 int main(int argc, char **argv)
 {
   // Without this, OwnTone closing the pipe would kill us. See put()
   signal(SIGPIPE, SIG_IGN);
+
+  if ((argc == 3 || argc == 4) && strcmp(argv[1], "--volume") == 0)
+    return volume_command(argv[2], argc == 4 ? argv[3] : NULL);
 
   // Both run_ functions loop forever, so falling through means bad arguments
 
@@ -287,6 +441,7 @@ int main(int argc, char **argv)
       fifo_path = argv[3];
       run_device(argv[2]);
     }
-  fprintf(stderr, "usage: podtap --device <UID> <fifo> | podtap --tone <fifo>\n");
+  fprintf(stderr, "usage: podtap --device <UID> <fifo> | podtap --tone <fifo> | "
+                  "podtap --volume <UID> [0..1]\n");
   return 2;
 }
