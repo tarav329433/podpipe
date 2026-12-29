@@ -112,7 +112,7 @@ tar xf "build/owntone-$OWNTONE_VERSION.tar.xz" -C build
 # needs only Apple's frameworks
 say "4/5 podtap (captures BlackHole)"
 mkdir -p "$PREFIX/bin"
-env -u CFLAGS -u LDFLAGS cc -O2 -Wall -o "$PREFIX/bin/podtap" src/podtap.c -framework AudioToolbox -framework CoreFoundation
+env -u CFLAGS -u LDFLAGS cc -O2 -Wall -o "$PREFIX/bin/podtap" src/podtap.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
 
 # --- 5. Podpipe.app ----------------------------------------------------------
 # macOS ties permissions to the exact build, so build it again only when its
