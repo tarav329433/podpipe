@@ -204,6 +204,69 @@ class MenuBarApp(unittest.TestCase):
             self.skipTest("clicking is not allowed here: " + result.stderr)
         self.wait_for(lambda: self.status()["capture"], "the click to turn it on")
 
+    PROCESS = ('tell application "System Events" to tell (first process whose bundle identifier is '
+               '"io.github.tarav329433.podpipe") to ')
+
+    def ask(self, what):
+        """Ask System Events about the app. "" if it cannot tell."""
+        return subprocess.run(["osascript", "-e", self.PROCESS + what], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, universal_newlines=True).stdout.strip()
+
+    def mouse(self, kind, element):
+        """Click in the middle of an element, given in System Events' words."""
+        x, y, w, h = [int(n) for n in (self.ask("get position of " + element) + ", "
+                                       + self.ask("get size of " + element)).split(", ")]
+        subprocess.check_call([self.clicker, kind, str(x + w // 2), str(y + h // 2)])
+
+    def test_menu_chooses_speakers(self):
+        self.clicker = self.p.path("mouse")
+        subprocess.check_call(["swiftc", "-o", self.clicker, os.path.join(REPO, "tests/mouse.swift")])
+        self.ok("pick", "1", "2")
+        self.ok("login", "on")
+        self.allow_microphone()
+        time.sleep(3)
+        icon = "menu bar item 1 of menu bar 1"
+        if not self.ask("get position of " + icon):
+            icon = "menu bar item 1 of menu bar 2"
+        menu = "menu 1 of " + icon
+
+        def chosen():
+            return [c["name"] for c in self.status()["choices"] if c["chosen"]]
+
+        for kind in ("right", "option"):
+            self.mouse(kind, icon)
+            time.sleep(1)
+            print("\n%s-click menu: %s" % (kind, self.ask("get name of every menu item of " + menu)))
+            print("inside: %s" % self.ask("get entire contents of " + menu)[:1500])
+            self.shot("menu-" + kind)
+            self.assertTrue(self.ask("get name of every menu item of " + menu), "no menu after a %s-click" % kind)
+            # Escape
+            subprocess.call(["osascript", "-e", 'tell application "System Events" to key code 53'])
+            time.sleep(1)
+        self.assertFalse(self.status()["capture"], "opening the menu must not start sound")
+
+        # Two choices in one visit: the menu has to stay open
+        self.mouse("right", icon)
+        time.sleep(1)
+        for name in ("Pod 3", "Pod 1"):
+            box = next('checkbox 1 of menu item %d of %s' % (n, menu) for n in range(1, 30)
+                       if name in self.ask("get name of checkbox 1 of menu item %d of %s" % (n, menu)))
+            self.mouse("left", box)
+            time.sleep(2)
+        self.shot("menu-chosen")
+        self.wait_for(lambda: chosen() == ["Pod 2", "Pod 3"], "the choices, not %s" % chosen())
+        subprocess.call(["osascript", "-e", 'tell application "System Events" to key code 53'])
+        time.sleep(1)
+
+        # A second click while it is still connecting must not turn it off again
+        self.mouse("left", icon)
+        time.sleep(0.5)
+        self.mouse("left", icon)
+        self.wait_for(lambda: self.status()["capture"], "sound")
+        time.sleep(8)
+        self.assertEqual([s["name"] for s in self.status()["speakers"]], ["Pod 2", "Pod 3"])
+        self.assertNotIn("failed", self.p.read("engine/app.log"))
+
     @unittest.skipUnless(os.environ.get("PODPIPE_SSH") == "1", "needs ssh localhost")
     def test_over_real_ssh(self):
         settings = " ".join("%s='%s'" % (k, self.p.env[k]) for k in ("PODS_FAKE_DIR", "PODS_PORT", "HOME"))

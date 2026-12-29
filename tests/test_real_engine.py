@@ -107,7 +107,13 @@ class RealEngine(unittest.TestCase):
         shutil.rmtree(usr)
         shutil.copytree(PREFIX, usr, symlinks=True)
         os.makedirs(os.path.join(usr, "bin"), exist_ok=True)
-        compile_podtap(os.path.join(usr, "bin/podtap"))
+        # There is no BlackHole here, so "on" gets the chime instead. exec -a keeps
+        # the name by which ./pods recognises the process
+        compile_podtap(cls.p.path("real-podtap"))
+        with open(os.path.join(usr, "bin/podtap"), "w") as f:
+            f.write('#!/bin/bash\nif [ "$1" = --volume ]; then exit 1; fi\n'
+                    'exec -a "$0" "%s" --tone "${@: -1}"\n' % cls.p.path("real-podtap"))
+        os.chmod(os.path.join(usr, "bin/podtap"), 0o755)
 
     def pod(self, *args):
         """Like Podpipe.run, but with the real waiting times."""
@@ -146,6 +152,27 @@ class RealEngine(unittest.TestCase):
             self.ok("tone", "--each")
             volumes = {s["name"]: s["volume"] for s in self.p.settings()["speakers"]}
             self.assertEqual((volumes[names[0]], volumes[names[1]]), (20, 35))
+
+        with self.subTest("speakers can come and go without disturbing the others"):
+            self.ok("pick", *names[:3])
+            for s in self.pods:
+                s.forget()
+            self.ok("on")
+            self.ok("add", names[3])
+            self.ok("drop", names[2])
+            time.sleep(6)
+            self.assertIsNotNone(self.pods[3].first, "the added speaker is silent")
+            left = len(self.pods[2].sound)
+            time.sleep(2)
+            self.assertEqual(len(self.pods[2].sound), left, "the dropped speaker still plays")
+            # The chime repeats exactly every 2 s, so any gap, skip or repeat in
+            # what the others played shows as a difference from 2 s earlier
+            for s in self.pods[:2]:
+                sound = bytes(s.sound[:len(s.sound) // 4 * 4])
+                self.assertGreater(len(sound), 10 * BYTES_PER_SECOND)
+                self.assertTrue(sound[2 * BYTES_PER_SECOND:] == sound[:-2 * BYTES_PER_SECOND], s.name + " was disturbed")
+            self.ok("off")
+            self.ok("pick", *names)
 
         with self.subTest("a dead speaker is reported and the others still play"):
             self.pods[-1].stop()

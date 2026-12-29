@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(HERE)
 FAKES = os.path.join(HERE, "fakes")
 BUSY = 75
+INTERRUPTED = 130
 
 SIX = [{"id": str(n), "name": "Pod %d" % n} for n in range(1, 7)]
 
@@ -381,6 +382,120 @@ class Slider(Case):
         self.ok("off")
 
 
+class ChangingSpeakers(Case):
+    def playing(self):
+        return {s["name"]: s["volume"] for s in json.loads(self.ok("status", "--json"))["speakers"]}
+
+    def chosen(self):
+        return [c["name"] for c in json.loads(self.ok("status", "--json"))["choices"] if c["chosen"]]
+
+    def test_add_and_drop_while_off(self):
+        self.choose("1", "2")
+        self.ok("vol", "33", "Pod 2")
+        self.ok("add", "3", "pod 4")
+        self.ok("drop", "Pod 1", "4")
+        self.assertEqual(self.chosen(), ["Pod 2", "Pod 3"])
+        self.ok("add", "2")  # Already chosen: nothing changes, volume included
+        self.assertEqual([s["volume"] for s in self.p.settings()["speakers"]], [33, 20])
+        self.ok("drop", "2", "3")  # All of them: fine while off
+        code, _, err = self.p.run("on")
+        self.assertEqual(code, 1)
+        self.assertIn("no speakers chosen", err)
+
+    def test_add_and_drop_while_sending_leave_the_rest_alone(self):
+        self.choose("1", "2")
+        self.ok("vol", "40", "Pod 1")
+        self.ok("on")
+        self.ok("add", "3")
+        self.assertEqual(self.playing(), {"Pod 1": 40, "Pod 2": 20, "Pod 3": 20})
+        self.ok("drop", "1")
+        self.assertEqual(self.playing(), {"Pod 2": 20, "Pod 3": 20})
+        # The loudest has gone, so the slider comes down to the next. Otherwise
+        # the first touch of the slider would make the others jump
+        self.assertEqual(self.p.read("fake/slider"), "0.2000 0\n")
+        self.assertEqual(len(self.p.events("capture")), 1)
+        self.assertEqual(self.chosen(), ["Pod 2", "Pod 3"])
+
+    def test_the_last_one_cannot_be_dropped_while_sending(self):
+        self.choose("1")
+        self.ok("on")
+        code, _, err = self.p.run("drop", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("./pods off", err)
+        self.assertEqual(self.chosen(), ["Pod 1"])
+
+    def test_adding_to_a_muted_group_is_silent(self):
+        self.choose("1")
+        self.ok("on")
+        self.p.write("fake/slider", "0.2000 1\n")
+        self.wait_for(lambda: self.playing() == {"Pod 1": 0}, "mute")
+        self.ok("add", "2")
+        self.assertEqual(self.playing(), {"Pod 1": 0, "Pod 2": 0})
+        self.assertEqual(self.p.read("fake/slider"), "0.2000 1\n")
+        self.p.write("fake/slider", "0.2000 0\n")
+        self.wait_for(lambda: self.playing() == {"Pod 1": 20, "Pod 2": 20}, "both to come back")
+
+    def test_volume_zero_can_be_undone_with_the_slider(self):
+        self.choose("1", "2")
+        self.ok("on")
+        self.ok("vol", "0")
+        self.assertEqual(self.p.read("fake/slider"), "0.0000 0\n")
+        time.sleep(0.5)
+        self.p.write("fake/slider", "0.3000 0\n")
+        self.wait_for(lambda: self.playing() == {"Pod 1": 30, "Pod 2": 30}, "sound")
+
+    def test_this_mac_cannot_be_chosen(self):
+        self.p.write("fake/computer-name", "Pod 6")
+        self.assertIn("cannot be chosen", self.ok("list"))
+        for args in (("pick", "6"), ("add", "Pod 6")):
+            code, _, err = self.p.run(*args)
+            self.assertEqual(code, 1)
+            self.assertIn("loop", err)
+        self.ok("pick", "all")
+        self.assertEqual(self.chosen(), ["Pod %d" % n for n in range(1, 6)])
+        self.assertEqual([c["name"] for c in json.loads(self.ok("status", "--json"))["choices"] if c["this_mac"]],
+                         ["Pod 6"])
+
+    def test_refused_speaker_is_not_added(self):
+        self.p.write("fake/speakers.json", json.dumps(SIX[:1] + [dict(SIX[1], refuse=True)]))
+        self.choose("1")
+        self.ok("off")
+        self.ok("on")
+        code, out, _ = self.p.run("add", "2")
+        self.assertEqual(code, 1)
+        self.assertIn("could not use Pod 2", out)
+        self.assertEqual(self.chosen(), ["Pod 1"])
+
+
+class NetworkPermission(Case):
+    """macOS refuses connections at once while it asks about the local network."""
+
+    def setUp(self):
+        super().setUp()
+        self.choose("1", "2")
+        self.p.write("fake/blocked")
+
+    def test_the_app_keeps_trying_until_it_is_answered(self):
+        on = self.p.start("on", PODS_DIRECT="1")
+        self.wait_for(lambda: len(self.p.events("blocked")) > 3, "a second try")
+        os.remove(self.p.path("fake/blocked"))
+        out, err = on.communicate(timeout=60)
+        self.assertEqual(on.returncode, 0, out + err)
+        self.assertIn("local network", out)
+        self.assertNotIn("could not use", out)
+
+    def test_off_stops_the_waiting(self):
+        on = self.p.start("on", PODS_DIRECT="1")
+        self.wait_for(lambda: len(self.p.events("blocked")) > 3, "a second try")
+        self.ok("off", PODS_WAIT="10")
+        on.communicate(timeout=60)
+        self.assertEqual(on.returncode, INTERRUPTED)
+
+    def test_from_terminal_it_fails_at_once(self):
+        self.assertEqual(self.p.run("on")[0], 1)
+        self.assertEqual(len(self.p.events("blocked")), 2)
+
+
 class ThroughTheApp(Case):
     """What the menu bar app does for other processes. Its _agent is run here
     without the app; tests/test_app.py runs the real app on a Mac."""
@@ -405,6 +520,7 @@ class ThroughTheApp(Case):
         out = self.ok("on", SSH_CONNECTION="1.2.3.4 5 6.7.8.9 22")
         self.assertIn("sending, volume 20", out)
         self.assertIn("app=1", out)
+        self.assertRegex(self.p.read("engine/pods.log"), r"\[ssh\] on -> 0 ")
         self.assertEqual(len(json.loads(self.ok("list", "--json"))), 6)
         self.p.write("fake/no-blackhole")
         code, _, err = self.p.run("on")
@@ -543,8 +659,9 @@ class Locking(Case):
         tone = self.start_tone()
         self.ok("off")
         tone.communicate(timeout=60)
-        self.assertNotEqual(tone.returncode, 0)
+        self.assertEqual(tone.returncode, INTERRUPTED)
         self.assertEqual(self.p.children(), [])
+        self.assertRegex(self.p.read("engine/pods.log"), r"off interrupts tone \(process \d+\)\n.*tone -> interrupted")
 
     def test_interrupted_while_starting_a_process(self):
         # A process whose pid was never recorded could not be stopped by "off"
@@ -552,7 +669,7 @@ class Locking(Case):
         self.ok("off")
         for program in ("owntone", "podtap"):
             with self.subTest(program):
-                self.assertEqual(self.p.run("on", INTERRUPT_SPAWN=program)[0], 1)
+                self.assertEqual(self.p.run("on", INTERRUPT_SPAWN=program)[0], INTERRUPTED)
                 self.assertNotEqual(self.p.children(), [])
                 self.ok("off")
                 self.assertEqual(self.p.children(), [])

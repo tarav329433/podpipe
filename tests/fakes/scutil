@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Stand-in for scutil --get ComputerName. Prints FAKE_DIR/computer-name, if any."""
+import os
+import sys
+
+try:
+    with open(os.path.join(os.environ["PODS_FAKE_DIR"], "computer-name")) as f:
+        print(f.read())
+except FileNotFoundError:
+    sys.exit(1)
