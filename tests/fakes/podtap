@@ -3,6 +3,9 @@
 
 The real podtap is tested in tests/test_podtap.py. If FAKE_DIR/no-capture exists,
 it fails at once, as podtap does when macOS refuses the capture device.
+
+FAKE_DIR/slider holds BlackHole's "<slider 0..1> <muted>". Tests move the slider by
+replacing it. Without that file, the device has no volume control.
 """
 import json
 import os
@@ -11,9 +14,31 @@ import sys
 import time
 
 signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-FAKE_DIR = os.environ["FAKE_DIR"]
+FAKE_DIR = os.environ["PODS_FAKE_DIR"]
 if os.path.exists(os.path.join(FAKE_DIR, "no-capture")):
     sys.exit("podtap: told to fail")
+SLIDER = os.path.join(FAKE_DIR, "slider")
+
+
+def read_slider():
+    try:
+        with open(SLIDER) as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+if sys.argv[1] == "--volume":
+    if not read_slider():
+        sys.exit(1)
+    if len(sys.argv) == 4:
+        with open(SLIDER + ".new", "w") as f:
+            f.write("%s 0\n" % sys.argv[3])
+        os.replace(SLIDER + ".new", SLIDER)
+    sys.stdout.write(read_slider())
+    sys.exit()
+
+slider = ""
 with open(os.path.join(FAKE_DIR, "events.jsonl"), "a") as f:
     f.write(json.dumps({"event": "capture", "args": sys.argv[1:-1], "pid": os.getpid()}) + "\n")
 while True:
@@ -22,5 +47,9 @@ while True:
             while True:
                 pipe.write(bytes(1764))  # 10 ms of 44.1 kHz stereo 16-bit
                 time.sleep(0.01)
+                if "--device" in sys.argv and read_slider() != slider:
+                    slider = read_slider()
+                    sys.stdout.write(slider)
+                    sys.stdout.flush()
     except BrokenPipeError:
         pass

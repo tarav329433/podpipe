@@ -52,8 +52,9 @@ class Podpipe:
             shutil.copy(os.path.join(FAKES, os.path.basename(name)), target)
         self.write("fake/speakers.json", json.dumps(speakers))
         self.write("fake/output", "MacBook Pro Speakers")
-        self.env = dict(os.environ, FAKE_DIR=self.fake, PODS_PORT=str(port or free_port()),
-                        PODS_WAIT="30", PATH=FAKES + os.pathsep + os.environ["PATH"])
+        self.write("fake/slider", "0.9000 0\n")
+        self.env = dict(os.environ, PODS_FAKE_DIR=self.fake, PODS_PORT=str(port or free_port()),
+                        PODS_WAIT="30", HOME=self.fake, PATH=FAKES + os.pathsep + os.environ["PATH"])
 
     def path(self, name):
         return os.path.join(self.root, name)
@@ -89,7 +90,7 @@ class Podpipe:
         return [e for e in found if e["event"] == kind]
 
     def children(self):
-        """Process ids of every engine and capture this folder has running."""
+        """Process ids of every engine and capture that this folder has running."""
         out = subprocess.run(["ps", "-A", "-o", "pid=,stat=,command="], stdout=subprocess.PIPE,
                              universal_newlines=True).stdout
         return [int(line.split()[0]) for line in out.splitlines()
@@ -289,6 +290,197 @@ class Faults(Case):
         self.assertEqual(self.p.read("settings.json"), "{oops")
 
 
+class Slider(Case):
+    speakers = SIX[:3]
+
+    def setUp(self):
+        super().setUp()
+        self.choose()
+        self.ok("vol", "40")
+        self.ok("vol", "20", "Pod 2")
+        self.ok("on")
+
+    def move(self, value, muted=0):
+        self.p.write("fake/slider.new", "%.4f %d\n" % (value, muted))
+        os.replace(self.p.path("fake/slider.new"), self.p.path("fake/slider"))
+
+    def volumes(self):
+        return [s["volume"] for s in json.loads(self.ok("status", "--json"))["speakers"]]
+
+    def expect(self, *volumes):
+        self.wait_for(lambda: self.volumes() == list(volumes), "volumes %s, not %s" % (volumes, self.volumes()))
+
+    def test_slider_starts_at_the_loudest_speaker_and_is_put_back(self):
+        self.assertEqual(self.p.read("fake/slider"), "0.4000 0\n")
+        self.assertEqual(self.volumes(), [40, 20, 40])
+        self.ok("off")
+        self.assertEqual(float(self.p.read("fake/slider").split()[0]), 0.9)
+
+    def test_speakers_follow_and_keep_their_relation(self):
+        self.move(0.8)
+        self.expect(80, 40, 80)
+        self.move(0.01)
+        self.expect(1, 1, 1)  # Never rounded down to silence
+        self.move(0.6)
+        self.expect(60, 30, 60)
+
+    def test_mute_and_bottom_silence_then_come_back(self):
+        self.move(0.4, muted=1)
+        self.expect(0, 0, 0)
+        self.move(0.4)
+        self.expect(40, 20, 40)
+        self.move(0)
+        self.expect(0, 0, 0)
+        self.move(0.2)
+        self.expect(20, 10, 20)
+
+    def test_vol_moves_the_slider_and_keeps_a_new_relation(self):
+        self.ok("vol", "10", "Pod 3")
+        self.assertEqual(self.p.read("fake/slider"), "0.4000 0\n")
+        self.ok("vol", "60", "Pod 1")
+        self.assertEqual(self.p.read("fake/slider"), "0.6000 0\n")
+        time.sleep(0.5)
+        self.move(0.3)
+        self.expect(30, 10, 5)
+
+    def test_moves_are_saved_by_off_but_silence_is_not(self):
+        self.move(0.8)
+        self.expect(80, 40, 80)
+        self.ok("off")
+        self.assertEqual([s["volume"] for s in self.p.settings()["speakers"]], [80, 40, 80])
+        self.ok("on")
+        self.move(0)
+        self.expect(0, 0, 0)
+        self.ok("off")
+        self.assertEqual([s["volume"] for s in self.p.settings()["speakers"]], [80, 40, 80])
+
+    def test_hook_gets_the_volume_once_the_slider_settles(self):
+        self.p.write("hooks/after-volume", '#!/bin/sh\necho "$1" >>fake/hook\n')
+        os.chmod(self.p.path("hooks/after-volume"), 0o755)
+        for value in (0.5, 0.6, 0.7):
+            self.move(value)
+            time.sleep(0.1)
+        self.wait_for(lambda: os.path.exists(self.p.path("fake/hook")), "the hook")
+        time.sleep(1)
+        self.assertEqual(self.p.read("fake/hook"), "70\n")
+
+    def test_follower_ends_with_the_capture(self):
+        self.ok("off")
+        self.wait_for(lambda: not self.followers(), "the follower to end")
+
+    def followers(self):
+        out = subprocess.run(["ps", "-A", "-o", "command="], stdout=subprocess.PIPE, universal_newlines=True).stdout
+        return [line for line in out.splitlines() if self.p.pods + " _follow" in line]
+
+    def test_works_without_a_volume_control(self):
+        self.ok("off")
+        os.remove(self.p.path("fake/slider"))
+        self.ok("on")
+        self.ok("vol", "33")
+        self.assertEqual(self.volumes(), [33, 33, 33])
+        self.ok("off")
+
+
+class ThroughTheApp(Case):
+    """What the menu bar app does for other processes. Its _agent is run here
+    without the app; tests/test_app.py runs the real app on a Mac."""
+
+    def setUp(self):
+        super().setUp()
+        self.choose("1")
+        self.ok("off")
+        self.agent = self.start_agent()
+        self.addCleanup(lambda: self.agent.communicate(timeout=20))
+
+    def start_agent(self):
+        agent = subprocess.Popen([sys.executable, self.p.pods, "_agent"], env=dict(self.p.env, FROM_APP="1"),
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.wait_for(lambda: json.loads(self.ok("status", "--json"))["app"], "the agent")
+        return agent
+
+    def test_commands_run_there_with_output_and_status_here(self):
+        # The hook shows whose environment the command ran in
+        self.p.write("hooks/after-on", '#!/bin/sh\necho "app=$FROM_APP"\n')
+        os.chmod(self.p.path("hooks/after-on"), 0o755)
+        out = self.ok("on", SSH_CONNECTION="1.2.3.4 5 6.7.8.9 22")
+        self.assertIn("sending, volume 20", out)
+        self.assertIn("app=1", out)
+        self.assertEqual(len(json.loads(self.ok("list", "--json"))), 6)
+        self.p.write("fake/no-blackhole")
+        code, _, err = self.p.run("on")
+        self.assertEqual(code, 1)
+        self.assertIn("is missing", err)
+        self.ok("off")
+        self.assertEqual(self.p.children(), [])
+
+    def test_waiting_limit_is_the_callers(self):
+        tone = self.start_tone()
+        self.assertEqual(self.p.run("list", PODS_WAIT="0")[0], BUSY)
+        self.ok("off")  # Interrupts it, through the agent too
+        tone.communicate(timeout=60)
+        self.assertNotEqual(tone.returncode, 0)
+
+    def test_interrupting_the_caller_interrupts_the_command(self):
+        for how in (signal.SIGINT, signal.SIGKILL):  # Ctrl-C; a dropped SSH connection
+            with self.subTest(how):
+                tone = self.start_tone()
+                tone.send_signal(how)
+                tone.communicate(timeout=60)
+                self.ok("vol", "20", PODS_WAIT="10")  # The lock is free again
+                running = [p for p in self.p.children()]
+                self.assertEqual(len(running), 1, "only the engine")
+
+    def test_agent_ends_with_the_app_and_sound_goes_on(self):
+        self.ok("on")
+        self.agent.communicate(timeout=20)
+        self.assertEqual(len(self.p.children()), 2)
+        self.ok("off")  # Directly, now that there is no app
+
+    def test_agent_refuses_other_commands(self):
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        here = os.getcwd()
+        os.chdir(self.p.path("engine"))
+        s.connect("agent.sock")
+        self.assertEqual(os.stat("agent.sock").st_mode & 0o077, 0)  # This user only
+        os.chdir(here)
+        socket.send_fds(s, [b'{"args": ["_agent"]}'], [1, 2])
+        self.assertEqual(s.recv(10), b"")
+        self.ok("list")  # And it still works
+
+
+class Login(Case):
+    def test_ssh_without_the_app_explains_itself(self):
+        self.choose("1")
+        code, _, err = self.p.run("on", SSH_CONNECTION="1.2.3.4 5 6.7.8.9 22")
+        self.assertEqual(code, 1)
+        self.assertIn("login on", err)
+        self.assertEqual(self.p.read("fake/output"), "MacBook Pro Speakers")
+
+    def test_login_needs_the_app_to_be_built(self):
+        code, _, err = self.p.run("login", "on")
+        self.assertEqual(code, 1)
+        self.assertIn("install.sh", err)
+
+    def test_start_after_a_shutdown_puts_the_sound_back(self):
+        self.choose("1")
+        self.ok("on")
+        for pid in self.p.children():
+            os.kill(pid, signal.SIGKILL)
+        self.ok("_resume")
+        self.assertEqual(self.p.read("fake/output"), "MacBook Pro Speakers")
+        self.assertEqual(self.p.children(), [])
+
+    def test_start_sends_if_asked_to(self):
+        self.choose("1")
+        self.p.write("settings.json", json.dumps(dict(self.p.settings(), play_at_login=True)))
+        self.ok("_resume")
+        self.assertEqual(self.p.read("fake/output"), "BlackHole 2ch")
+        captures = len(self.p.events("capture"))
+        self.ok("_resume")  # The app restarted: leave the sound alone
+        self.assertEqual(len(self.p.events("capture")), captures)
+
+
 class Locking(Case):
     def test_simultaneous_volume_changes_are_all_kept(self):
         # Without the lock these overwrite each other's settings.json
@@ -339,6 +531,12 @@ class Locking(Case):
         self.ok("log", PODS_WAIT="0")
         self.assertIsNone(tone.poll())
         tone.communicate(timeout=60)
+
+    def test_status_answers_while_the_engine_is_starting_or_stopping(self):
+        # The process is there, but nothing answers: here, because of the port
+        self.choose("1")
+        state = json.loads(self.ok("status", "--json", PODS_PORT=str(free_port())))
+        self.assertEqual((state["engine"], state["player"], state["speakers"]), (True, "not ready", []))
 
     def test_off_interrupts_a_chime(self):
         self.choose("1")

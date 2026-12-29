@@ -26,7 +26,8 @@ many faults are in the sender, and are best fixed there.
 | --- | --- |
 | `pods` | the command line; starts and stops everything |
 | `src/podtap.c` | captures BlackHole, or makes the test chime, into a pipe |
-| `install.sh` | builds OwnTone and podtap inside this folder |
+| `app/` | the menu bar app, which also holds the macOS permissions |
+| `install.sh` | builds OwnTone, podtap and the app inside this folder |
 | `versions.env` | pinned versions and checksums |
 | `patches/` | optional fixes applied to OwnTone when it is built |
 | `hooks/` | your own scripts, run after `on` and `off` |
@@ -82,6 +83,7 @@ commit.
 | `tests/test_pods.py` | every command, faults, and commands run at the same time, with stand-ins from `tests/fakes/` |
 | `tests/test_podtap.py` | the real `podtap`: sound format, pace, and losing its reader |
 | `tests/test_real_engine.py` | the real OwnTone: all six in step, volume, a dead speaker. Skipped unless set up; see the top of the file |
+| `tests/test_mac.py` | the real BlackHole, menu bar app, login and SSH. Skipped except on GitHub, because it takes over the Mac's sound |
 
 - A fix comes with a test that fails without it. Check that it does fail.
 - A new command needs a test for what happens when another one is running.
@@ -93,9 +95,11 @@ Don't run the sound checks on someone's speakers without their say-so.
 
 ### State as of 2026-12-28
 
-- On a Mac: the build succeeds and the chime runs without engine errors.
-- Not yet tested: capture from BlackHole (`./pods on`), and any confirmed
-  report of what real HomePods played.
+- On a Mac with HomePods: `./pods on` from Terminal plays on all of them.
+- On GitHub's Mac, with stand-in speakers: the menu bar app, login, SSH and the
+  volume slider.
+- Not yet tested: those four with real HomePods, and what happens when the Mac
+  sleeps or changes network while sending.
 - The simulated speakers use AirPlay 1. HomePods use AirPlay 2, so no automated
   test can show that an Apple update broke something.
 

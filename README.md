@@ -39,11 +39,35 @@ list too. Do not pick this Mac.
     ./pods off
 
 Everything the Mac plays goes to the speakers, about 2.2 seconds late. That suits
-music, not video or calls. The keyboard volume keys may not change the speaker
-volume; use `./pods vol`, touch or Siri.
+music, not video or calls.
+
+The Mac's volume keys and slider set the speakers while sound is being sent. The
+slider stands for the loudest speaker, and the others keep their level relative to
+it. Speakers can still be changed one at a time, with `./pods vol`, touch or Siri.
 
 If the engine stops while sending, the Mac is silent because its output is still
 BlackHole. `./pods off` puts it back.
+
+## Menu bar, login and SSH
+
+    ./pods login on      menu bar app, now and at every login
+    ./pods login play    the same, and start sending whenever that app starts
+    ./pods login off     undo that
+    ./pods login         show which
+
+Click the speaker symbol in the menu bar to turn sending on or off. Right-click it
+for a menu.
+
+The first time, macOS asks on the Mac's own screen whether Podpipe may use the
+microphone (BlackHole counts as one) and the local network. Allow both. It asks
+again after an update that changes the app.
+
+With the app running, every command works over SSH:
+
+    ssh your-mac 'cd ~/Developer/podpipe && ./pods on'
+
+Someone must be logged in at the Mac's screen; it may be locked. Without the app,
+`./pods on` over SSH refuses, because macOS would record only silence.
 
 ## Scripting
 
@@ -60,6 +84,8 @@ BlackHole. `./pods off` puts it back.
       #!/bin/sh
       osascript -e 'tell application "Spotify" to play'
 
+- `hooks/after-volume` runs with the new volume, 0 to 100, once the Mac's slider
+  has stopped moving.
 - While it runs, OwnTone's JSON API is at `http://127.0.0.1:3789/api/`:
   https://owntone.github.io/owntone-server/json-api/
 
@@ -93,5 +119,5 @@ See `CONTRIBUTING.md`. SIMs: also read `AGENTS.md`.
 
 ## Remove
 
-`./pods off`, then delete this folder. The Homebrew packages stay; other software
+`./pods off` and `./pods login off`, then delete this folder. The Homebrew packages stay; other software
 may use them.

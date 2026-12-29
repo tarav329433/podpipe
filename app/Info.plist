@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- For engine/Podpipe.app, which install.sh builds from this folder.
+     macOS shows the two UsageDescription texts when it asks for permission. If
+     either key is missing it refuses without asking, and sound is silent.
+     CFBundleIdentifier must match LABEL in ./pods. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.tarav329433.podpipe</string>
+	<key>CFBundleName</key>
+	<string>Podpipe</string>
+	<key>CFBundleExecutable</key>
+	<string>Podpipe</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<!-- In the menu bar only: no Dock icon -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>podpipe records the BlackHole sound device, which macOS counts as a microphone, to send this Mac's sound to your speakers. It never opens a real microphone.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>podpipe finds your AirPlay speakers and sends sound to them.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+	</array>
+</dict>
+</plist>
