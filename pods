@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Send this Mac's sound to several HomePods at once.
+
+  ./pods list              show the AirPlay speakers on the network
+  ./pods pick 1 2 Kitchen  choose speakers by number or name ("all" for every one)
+  ./pods tone [--each]     play a chime on the chosen speakers (or on one at a time)
+  ./pods on                send the Mac's sound to the chosen speakers
+  ./pods off               stop, and put the Mac's sound output back
+  ./pods vol 30            set the volume of every chosen speaker (0-100)
+  ./pods vol 30 Kitchen    set one speaker
+  ./pods status            show what is running
+  ./pods log               show the last engine messages
+
+For scripts: list and status take --json. The exit status is 0 only if the
+command worked on every chosen speaker. Executable files hooks/after-on and
+hooks/after-off run after those commands.
+"""
+import getpass
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+ENGINE = os.path.join(ROOT, "engine")
+USR = os.path.join(ENGINE, "usr")
+CONF = os.path.join(ENGINE, "owntone.conf")
+EXTRA = os.path.join(ROOT, "speakers.conf")
+LIBRARY = os.path.join(ENGINE, "library")
+FIFO = os.path.join(LIBRARY, "mac")
+LOG = os.path.join(ENGINE, "owntone.log")
+CAPTURE_LOG = os.path.join(ENGINE, "podtap.log")
+SETTINGS = os.path.join(ROOT, "settings.json")
+ENGINE_PID = os.path.join(ENGINE, "owntone.pid")
+CAPTURE_PID = os.path.join(ENGINE, "podtap.pid")
+PREVIOUS = os.path.join(ENGINE, "previous-output")
+
+# Not OwnTone's usual 3689: the Music app can use that for Home Sharing.
+PORT = 3789
+API = "http://127.0.0.1:%d/api/" % PORT
+BLACKHOLE = "BlackHole 2ch"
+BLACKHOLE_UID = "BlackHole2ch_UID"
+FIRST_VOLUME = 20
+
+CONFIG = """# Written by ./pods each time the engine starts. Put speaker settings in
+# speakers.conf, and the buffer length in settings.json.
+general {{
+	uid = "{user}"
+	db_path = "{engine}/songs.db"
+	cache_dir = "{engine}/cache"
+	logfile = "{log}"
+	loglevel = {loglevel}
+	trusted_networks = {{ "localhost" }}
+	allow_origin = ""
+	start_buffer_ms = {buffer_ms}
+}}
+library {{
+	name = "podpipe"
+	port = {port}
+	directories = {{ "{library}" }}
+	pipe_autostart = true
+	pipe_sample_rate = 44100
+	pipe_bits_per_sample = 16
+}}
+audio {{
+	type = "disabled"
+}}
+"""
+
+
+def fail(text):
+    sys.exit("pods: " + text)
+
+
+def settings():
+    values = {"speakers": [], "buffer_ms": 2250, "loglevel": "log"}
+    try:
+        with open(SETTINGS) as f:
+            values.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    except ValueError as e:
+        fail("settings.json is not valid JSON: %s" % e)
+    return values
+
+
+def save(values):
+    with open(SETTINGS + ".new", "w") as f:
+        json.dump(values, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(SETTINGS + ".new", SETTINGS)
+
+
+def api(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(API + path, data=data, method=method)
+    # Never send this through a web proxy
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=20) as reply:
+        text = reply.read()
+    return json.loads(text) if text else {}
+
+
+# --- Processes -------------------------------------------------------------
+
+def running(pidfile, name):
+    """The pid in pidfile, if that process is still ours."""
+    try:
+        with open(pidfile) as f:
+            pid = int(f.read())
+    except (FileNotFoundError, ValueError):
+        return None
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "stat=,command="],
+                            stdout=subprocess.PIPE, universal_newlines=True)
+    line = result.stdout.strip()
+    if not line or line.startswith("Z") or os.path.join(USR, name) not in line:
+        return None
+    return pid
+
+
+def spawn(command, pidfile, log):
+    with open(log, "a") as out:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                   start_new_session=True)
+    with open(pidfile, "w") as f:
+        f.write(str(process.pid))
+    return process
+
+
+def stop(pidfile, name):
+    pid = running(pidfile, name)
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(100):
+            if not running(pidfile, name):
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    if os.path.exists(pidfile):
+        os.remove(pidfile)
+
+
+def start_engine():
+    if running(ENGINE_PID, "sbin/owntone"):
+        return
+    binary = os.path.join(USR, "sbin/owntone")
+    if not os.path.exists(binary):
+        fail("the engine is not built yet. Run ./install.sh first.")
+    for folder in (LIBRARY, os.path.join(ENGINE, "cache")):
+        os.makedirs(folder, exist_ok=True)
+    if not os.path.exists(FIFO):
+        os.mkfifo(FIFO, 0o600)
+    values = settings()
+    text = CONFIG.format(user=getpass.getuser(), engine=ENGINE, log=LOG, library=LIBRARY,
+                         loglevel=values["loglevel"], buffer_ms=int(values["buffer_ms"]), port=PORT)
+    if os.path.exists(EXTRA):
+        with open(EXTRA) as f:
+            text += "\n" + f.read()
+    with open(CONF, "w") as f:
+        f.write(text)
+    process = spawn([binary, "-f", "-c", CONF, "-P", os.path.join(ENGINE, "owntone.lock"),
+                     "--mdns-no-rsp", "--mdns-no-daap", "--mdns-no-cname", "--mdns-no-web"],
+                    ENGINE_PID, os.path.join(ENGINE, "owntone.out"))
+    for _ in range(100):
+        if process.poll() is not None:
+            show_log()
+            fail("the engine stopped while starting. Its last messages are above.")
+        try:
+            api("GET", "outputs")
+            if not api("GET", "library").get("updating"):
+                return
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        time.sleep(0.2)
+    fail("the engine started but does not answer. See ./pods log")
+
+
+# --- Speakers --------------------------------------------------------------
+
+def speakers():
+    found = [o for o in api("GET", "outputs")["outputs"] if o["type"].startswith("AirPlay")]
+    return sorted(found, key=lambda o: o["name"].casefold())
+
+
+def discover(wanted=None, seconds=12):
+    """Wait until every wanted id is there, or until the list stops growing."""
+    last, still = -1, 0
+    for _ in range(seconds * 2):
+        found = speakers()
+        if wanted is not None:
+            if wanted <= {o["id"] for o in found}:
+                return found
+        else:
+            still = still + 1 if len(found) == last else 0
+            last = len(found)
+            if found and still >= 6:
+                return found
+        time.sleep(0.5)
+    return speakers()
+
+
+def chosen():
+    """The chosen speakers that are on the network now."""
+    picks = settings()["speakers"]
+    if not picks:
+        fail("no speakers chosen yet. Run ./pods list, then ./pods pick 1 2 3 ...")
+    ids = {p["id"] for p in picks}
+    found = [o for o in discover(ids) if o["id"] in ids]
+    for p in picks:
+        if p["id"] not in {o["id"] for o in found}:
+            print("  not found on the network: %s" % p["name"])
+    if not found:
+        fail("none of the chosen speakers are on the network.")
+    return found
+
+
+def select(outputs):
+    """Turn on exactly these speakers. Report, and carry on without, any that refuse."""
+    api("PUT", "outputs/set", {"outputs": []})
+    working = []
+    volumes = saved_volumes()
+    for o in outputs:
+        reason = "the speaker did not accept the connection"
+        try:
+            # The engine forgets volumes and falls back to 50, so set it before any sound
+            api("PUT", "outputs/" + o["id"], {"volume": volumes[o["id"]]})
+            api("PUT", "outputs/" + o["id"], {"selected": True})
+            now = api("GET", "outputs/" + o["id"])
+            if now["selected"]:
+                working.append(o)
+                continue
+            if now.get("needs_auth_key"):
+                reason = "it wants pairing. In the Home app: Home Settings > Speakers & TV > Anyone On the Same Network"
+        except urllib.error.HTTPError as e:
+            reason = "%s (HTTP %d)" % (reason, e.code)
+        print("  could not use %s: %s" % (o["name"], reason))
+    if not working:
+        fail("no speaker could be used. See ./pods log")
+    return working
+
+
+def saved_volumes():
+    return {p["id"]: p.get("volume", FIRST_VOLUME) for p in settings()["speakers"]}
+
+
+def remember_volumes():
+    """Keep changes made by touch or Siri while playing."""
+    values = settings()
+    now = {o["id"]: o["volume"] for o in speakers() if o["selected"]}
+    for p in values["speakers"]:
+        p["volume"] = now.get(p["id"], p.get("volume", FIRST_VOLUME))
+    save(values)
+
+
+def report(outputs):
+    ids = {o["id"] for o in outputs}
+    time.sleep(6)  # Connections and the start buffer
+    state = {o["id"]: o for o in speakers()}
+    for o in outputs:
+        now = state.get(o["id"])
+        good = now is not None and now["selected"]
+        print("  %-28s %s" % (o["name"], "sending, volume %d" % now["volume"] if good else "DROPPED OUT"))
+    return api("GET", "player")["state"] == "play" and all(
+        i in state and state[i]["selected"] for i in ids)
+
+
+def feed(*args):
+    stop(CAPTURE_PID, "bin/podtap")
+    api("PUT", "player/stop")
+    open(CAPTURE_LOG, "w").close()
+    process = spawn([os.path.join(USR, "bin/podtap")] + list(args) + [FIFO], CAPTURE_PID, CAPTURE_LOG)
+    time.sleep(1)
+    if process.poll() is not None:
+        with open(CAPTURE_LOG) as f:
+            print(f.read().strip())
+        fail("audio capture did not start.")
+
+
+# --- Mac sound output ------------------------------------------------------
+
+def switcher(*args):
+    program = shutil.which("SwitchAudioSource") or "/opt/homebrew/bin/SwitchAudioSource"
+    try:
+        result = subprocess.run([program] + list(args), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True)
+    except FileNotFoundError:
+        fail("SwitchAudioSource is missing. Run ./install.sh again.")
+    return result.returncode, result.stdout.strip()
+
+
+def restore_output():
+    if not os.path.exists(PREVIOUS):
+        return
+    with open(PREVIOUS) as f:
+        name = f.read().strip()
+    # Leave the output alone if it was changed by hand in the meantime
+    if switcher("-c", "-t", "output")[1] == BLACKHOLE:
+        code, _ = switcher("-t", "output", "-s", name)
+        if code:
+            print("  could not switch back to %s. Choose an output in Sound settings." % name)
+            return
+        print("Mac sound output is back on %s." % name)
+    os.remove(PREVIOUS)
+
+
+def hook(name):
+    path = os.path.join(ROOT, "hooks", name)
+    if os.access(path, os.X_OK):
+        subprocess.run([path], cwd=ROOT)
+
+
+# --- Commands --------------------------------------------------------------
+
+def cmd_list(args):
+    start_engine()
+    picks = {p["id"] for p in settings()["speakers"]}
+    found = discover()
+    if not found and "--json" in args:
+        print("[]")
+        sys.exit(1)
+    if not found:
+        fail("no AirPlay speakers found. If macOS asked about the local network or incoming "
+             "connections, allow it and try again.")
+    save(dict(settings(), listed=[{"id": o["id"], "name": o["name"]} for o in found]))
+    if "--json" in args:
+        print(json.dumps([{"number": n, "id": o["id"], "name": o["name"], "type": o["type"],
+                           "chosen": o["id"] in picks, "needs_pairing": o["needs_auth_key"]}
+                          for n, o in enumerate(found, 1)], indent=2, ensure_ascii=False))
+        return
+    for n, o in enumerate(found, 1):
+        notes = [o["type"]]
+        if o["needs_auth_key"]:
+            notes.append("wants pairing")
+        if o["has_password"]:
+            notes.append("has a password")
+        print("%3d %s %-28s %s" % (n, "*" if o["id"] in picks else " ", o["name"], ", ".join(notes)))
+    print("\nChoose with: ./pods pick 1 2 3 ...   (* = chosen now)")
+
+
+def cmd_pick(args):
+    values = settings()
+    listed = values.get("listed") or fail("run ./pods list first.")
+    if args == ["all"]:
+        args = [str(n) for n in range(1, len(listed) + 1)]
+    picks = []
+    for a in args:
+        if a.isdigit() and 1 <= int(a) <= len(listed):
+            match = [listed[int(a) - 1]]
+        else:
+            match = [p for p in listed if p["name"].casefold() == a.casefold()]
+        if len(match) != 1:
+            fail("'%s' does not match one speaker in ./pods list." % a)
+        if match[0] not in picks:
+            picks += match
+    if not picks:
+        fail("choose at least one, for example: ./pods pick 1 2 3")
+    old = saved_volumes()
+    values["speakers"] = [dict(p, volume=old.get(p["id"], FIRST_VOLUME)) for p in picks]
+    save(values)
+    for p in values["speakers"]:
+        print("  %-28s volume %d" % (p["name"], p["volume"]))
+
+
+def cmd_tone(args):
+    if running(CAPTURE_PID, "bin/podtap"):
+        fail("sound is already being sent. Run ./pods off first.")
+    start_engine()
+    outputs = chosen()
+    rounds = [[o] for o in outputs] if args == ["--each"] else [outputs]
+    good = True
+    try:
+        for group in rounds:
+            try:
+                group = select(group)
+            except SystemExit:
+                good = False
+                if len(rounds) == 1:
+                    raise
+                continue
+            feed("--tone")
+            good = report(group) and good
+            time.sleep(4)
+            stop(CAPTURE_PID, "bin/podtap")
+            api("PUT", "player/stop")
+    finally:
+        stop(CAPTURE_PID, "bin/podtap")
+        api("PUT", "player/stop")
+    print("Done. The engine reports %s; what you heard is the real test."
+          % ("no problems" if good else "a problem, see above"))
+    if not good:
+        sys.exit(1)
+
+
+def cmd_on(args):
+    if switcher("-a", "-t", "input")[1].splitlines().count(BLACKHOLE) == 0:
+        fail('the audio device "%s" is missing.' % BLACKHOLE)
+    start_engine()
+    outputs = select(chosen())
+    feed("--device", BLACKHOLE_UID)
+    current = switcher("-c", "-t", "output")[1]
+    if current != BLACKHOLE:
+        with open(PREVIOUS, "w") as f:
+            f.write(current)
+        code, text = switcher("-t", "output", "-s", BLACKHOLE)
+        if code:
+            cmd_off([])
+            fail("could not switch the Mac's output to BlackHole: " + text)
+    good = report(outputs) and len(outputs) == len(settings()["speakers"])
+    print("The Mac's sound is going to the speakers, about %.1f seconds late."
+          % (settings()["buffer_ms"] / 1000.0) if good else "Not every chosen speaker is playing. See above and ./pods log")
+    print("Stop with: ./pods off")
+    hook("after-on")
+    if not good:
+        sys.exit(1)
+
+
+def cmd_off(args):
+    stop(CAPTURE_PID, "bin/podtap")
+    if running(ENGINE_PID, "sbin/owntone"):
+        try:
+            remember_volumes()
+            api("PUT", "player/stop")
+        except (urllib.error.URLError, OSError):
+            pass
+    stop(ENGINE_PID, "sbin/owntone")
+    restore_output()
+    print("Stopped.")
+    hook("after-off")
+
+
+def cmd_vol(args):
+    if not args or not args[0].isdigit() or int(args[0]) > 100:
+        fail("give a volume from 0 to 100, for example: ./pods vol 30")
+    name = " ".join(args[1:]).casefold()
+    values = settings()
+    picks = [p for p in values["speakers"] if not name or p["name"].casefold() == name]
+    if not picks:
+        fail("no chosen speaker has that name.")
+    for p in picks:
+        p["volume"] = int(args[0])
+    save(values)
+    live = {o["id"] for o in speakers()} if running(ENGINE_PID, "sbin/owntone") else set()
+    for p in picks:
+        if p["id"] in live:
+            api("PUT", "outputs/" + p["id"], {"volume": p["volume"]})
+        print("  %-28s volume %d" % (p["name"], p["volume"]))
+
+
+def cmd_status(args):
+    engine = bool(running(ENGINE_PID, "sbin/owntone"))
+    state = {
+        "engine": engine,
+        "capture": bool(running(CAPTURE_PID, "bin/podtap")),
+        "player": api("GET", "player")["state"] if engine else "stop",
+        "speakers": [{"id": o["id"], "name": o["name"], "volume": o["volume"]}
+                     for o in (speakers() if engine else []) if o["selected"]],
+    }
+    if "--json" in args:
+        print(json.dumps(state, indent=2, ensure_ascii=False))
+        return
+    print("engine:  %s" % ("running" if engine else "stopped"))
+    print("capture: %s" % ("running" if state["capture"] else "stopped"))
+    print("player:  %s" % state["player"])
+    for o in state["speakers"]:
+        print("  %-28s volume %d" % (o["name"], o["volume"]))
+    if state["capture"]:
+        with open(CAPTURE_LOG) as f:
+            print(f.read().rstrip())
+
+
+def show_log(lines=40):
+    for path in (LOG, os.path.join(ENGINE, "owntone.out"), CAPTURE_LOG):
+        if os.path.exists(path) and os.path.getsize(path):
+            print("--- %s" % os.path.relpath(path, ROOT))
+            with open(path, errors="replace") as f:
+                print("".join(f.readlines()[-lines:]).rstrip())
+
+
+def cmd_log(args):
+    show_log()
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    handler = globals().get("cmd_" + command)
+    if not handler:
+        sys.exit(__doc__.strip())
+    try:
+        handler(sys.argv[2:])
+    except KeyboardInterrupt:
+        sys.exit("\nStopped.")
+    except (urllib.error.URLError, OSError) as e:
+        fail("the engine did not respond as expected (%s). See ./pods log" % e)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,1 +1,89 @@
+# podpipe
+
 A multiple airplay device pipe and plugin for the Mac.  Mostly CL tools for now, but gui might come.  Most help is needed in keeping ahead of Airplay breaks Apple introduces to keep free software out.
+
+Sends this Mac's sound to several HomePods at once.
+
+    any Mac app -> BlackHole 2ch -> podtap -> named pipe -> OwnTone -> HomePods
+
+| Part | What it does | License |
+| --- | --- | --- |
+| BlackHole 2ch | virtual sound output, already installed | GPL-3.0 |
+| podtap (`src/podtap.c`) | copies BlackHole's sound into the pipe | GPL-3.0 (this repo) |
+| OwnTone 29.4 | sends the pipe to the speakers over AirPlay | GPL-2.0-or-later |
+| SwitchAudioSource | switches the Mac's sound output | MIT |
+
+## Set up
+
+    cd ~/Developer/podpipe
+    ./install.sh
+    ./pods list
+    ./pods pick 1 2 3 4 5 6
+    ./pods tone --each
+    ./pods tone
+    ./pods on
+
+Run these from Terminal. macOS gives the engine and the capture tool Terminal's
+permissions, so allow Terminal if macOS asks about the microphone, the local
+network or incoming connections. BlackHole counts as a microphone; podtap opens
+only that device.
+
+A stereo pair may show as one speaker or two. A Mac or Apple TV can show in the
+list too. Do not pick this Mac.
+
+## Every day
+
+    ./pods on
+    ./pods vol 30
+    ./pods vol 45 Kitchen
+    ./pods off
+
+Everything the Mac plays goes to the speakers, about 2.2 seconds late. That suits
+music, not video or calls. The keyboard volume keys may not change the speaker
+volume; use `./pods vol`, touch or Siri.
+
+If the engine stops while sending, the Mac is silent because its output is still
+BlackHole. `./pods off` puts it back.
+
+## Scripting
+
+- `./pods list --json` and `./pods status --json`
+- Exit status 0 means the command worked on every chosen speaker.
+- Executable files `hooks/after-on` and `hooks/after-off` run after those commands.
+  To start Spotify with the speakers, put this in `hooks/after-on` and
+  `chmod +x` it:
+
+      #!/bin/sh
+      osascript -e 'tell application "Spotify" to play'
+
+- While it runs, OwnTone's JSON API is at `http://127.0.0.1:3789/api/`:
+  https://owntone.github.io/owntone-server/json-api/
+
+## Settings
+
+`settings.json` (written by `pods`):
+
+- `buffer_ms`: 2250 by default. Lower means less delay and more risk of dropouts.
+- `loglevel`: `log`, or `debug` when tracking down a fault.
+
+`speakers.conf` (create it if needed) holds OwnTone settings for one speaker. For
+example, for a speaker that connects but stays silent:
+
+    airplay "Kitchen" {
+        ptp_disable = true
+    }
+
+Settings apply the next time the engine starts: `./pods off`, then `./pods on`.
+
+## When Apple breaks it
+
+1. `./pods tone --each` shows which speakers fail. `./pods log` shows why.
+2. Look for the fault at https://github.com/owntone/owntone-server/issues
+3. For a new release, edit `versions.env`. For a fix that is not released yet, save
+   it as `patches/name.patch`.
+4. Run `./install.sh` again.
+
+## Remove
+
+`./pods off`, then delete this folder. The Homebrew packages stay; other software
+may use them.

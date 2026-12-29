@@ -1,0 +1,11 @@
+# Built by install.sh
+/build/
+/engine/
+__pycache__/
+
+# This Mac's speakers
+/settings.json
+/settings.json.new
+/speakers.conf
+
+.DS_Store
