@@ -22,6 +22,7 @@ import json
 import os
 import re
 import select
+import socketserver
 import sys
 import threading
 import time
@@ -117,7 +118,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(code=204)
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # The inherited version also looks up this computer's name, which can
+        # take 40 s on a Mac. Nothing here uses the name
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 threading.Thread(target=read_pipe, daemon=True).start()
-server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+server = Server(("127.0.0.1", port), Handler)
 event("start", pid=os.getpid())
 server.serve_forever()
