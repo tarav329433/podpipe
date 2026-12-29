@@ -1,11 +1,18 @@
-# Built by install.sh
+# Keep generated files and anything about a particular home out of the repo.
+# Patterns starting with "/" match only at the top level.
+
+# Built by install.sh: downloads, sources, binaries, runtime state and logs
 /build/
 /engine/
 __pycache__/
 
-# This Mac's speakers
+# This Mac's speakers. Speaker names can be personal, so never commit these
 /settings.json
 /settings.json.new
 /speakers.conf
 
+# Note: hooks/ and patches/ are not ignored. git skips them while empty. Look at
+# a hook before committing it, since it may contain personal details.
+
+# macOS folder metadata
 .DS_Store

@@ -15,6 +15,51 @@ For scripts: list and status take --json. The exit status is 0 only if the
 command worked on every chosen speaker. Executable files hooks/after-on and
 hooks/after-off run after those commands.
 """
+# ============================================================================
+# NOTES FOR WHOEVER EDITS THIS (human or SIM). The docstring above is the help
+# text that "./pods" prints; keep it for users and put editor notes here.
+#
+# WHAT THIS IS
+#   The only command users run, and the only thing that starts or stops the two
+#   background processes:
+#     engine   OwnTone (engine/usr/sbin/owntone): finds speakers, sends AirPlay
+#     capture  podtap  (engine/usr/bin/podtap, from src/podtap.c): copies sound
+#              from BlackHole, or a test chime, into the named pipe
+#
+#   any Mac app -> BlackHole 2ch -> podtap -> pipe -> OwnTone -> HomePods
+#
+#   There is no resident Python process. Each command does its work and exits;
+#   the two children outlive it. State between commands is kept in files.
+#
+# FILES (paths are relative to this folder; none of these are in git)
+#   settings.json           user state, written by pods, safe to hand-edit:
+#                             speakers  [{id, name, volume 0-100}]  chosen ones
+#                             listed    [{id, name}]  last "list", so that
+#                                       "pick 3" means what the user saw
+#                             buffer_ms delay before sound starts (default 2250)
+#                             loglevel  OwnTone log level
+#   speakers.conf           optional extra OwnTone config, appended verbatim
+#   engine/owntone.conf     generated at every engine start; do not edit
+#   engine/library/mac      the named pipe
+#   engine/*.pid            process ids of the two children
+#   engine/previous-output  the Mac's sound output before "on", for "off"
+#   engine/owntone.log, engine/owntone.out, engine/podtap.log
+#
+# RULES TO KEEP
+#   - Python standard library only. It must run with the python3 that Apple's
+#     command line tools provide.
+#   - Scripting contract: exit 0 only if every chosen speaker worked; --json
+#     output keys for list and status are an interface, so add, don't rename.
+#   - Set a speaker's volume BEFORE selecting it (see select()).
+#   - A command named "x" is the function cmd_x(args); main() finds it by name.
+#     Add new commands to the docstring too.
+#   - Nothing here locks. Two pods commands run at the same moment can
+#     overwrite each other's settings.json or processes. Run one at a time.
+#
+# WHAT EXITS
+#   fail() raises SystemExit, so it works from any depth; cmd_tone relies on
+#   catching it.
+# ============================================================================
 import getpass
 import json
 import os
@@ -26,11 +71,14 @@ import time
 import urllib.error
 import urllib.request
 
+# --- Paths -------------------------------------------------------------------
+# realpath, so a symlink to pods from somewhere on PATH still finds this folder
 ROOT = os.path.dirname(os.path.realpath(__file__))
 ENGINE = os.path.join(ROOT, "engine")
 USR = os.path.join(ENGINE, "usr")
 CONF = os.path.join(ENGINE, "owntone.conf")
 EXTRA = os.path.join(ROOT, "speakers.conf")
+# OwnTone treats a named pipe inside its library folder as something to play
 LIBRARY = os.path.join(ENGINE, "library")
 FIFO = os.path.join(LIBRARY, "mac")
 LOG = os.path.join(ENGINE, "owntone.log")
@@ -40,13 +88,26 @@ ENGINE_PID = os.path.join(ENGINE, "owntone.pid")
 CAPTURE_PID = os.path.join(ENGINE, "podtap.pid")
 PREVIOUS = os.path.join(ENGINE, "previous-output")
 
+# --- Fixed values ------------------------------------------------------------
 # Not OwnTone's usual 3689: the Music app can use that for Home Sharing.
 PORT = 3789
 API = "http://127.0.0.1:%d/api/" % PORT
+# The same device under its display name (for SwitchAudioSource) and its Core
+# Audio UID (for podtap)
 BLACKHOLE = "BlackHole 2ch"
 BLACKHOLE_UID = "BlackHole2ch_UID"
+# Volume (0-100) for a speaker chosen for the first time. Deliberately low
 FIRST_VOLUME = 20
 
+# --- OwnTone configuration template ------------------------------------------
+# Filled in with str.format, so literal braces are doubled ({{ }}).
+#   uid              user the engine runs as: you, not a service account
+#   trusted_networks "localhost" only: nothing else may use the API without a
+#   allow_origin     password, and web pages from other origins get no access
+#   start_buffer_ms  the delay before sound; all speakers start together
+#   pipe_autostart   start playing as soon as audio appears in the pipe
+#   pipe_sample_rate, pipe_bits_per_sample  must match src/podtap.c
+#   audio disabled   the engine never plays on this Mac itself
 CONFIG = """# Written by ./pods each time the engine starts. Put speaker settings in
 # speakers.conf, and the buffer length in settings.json.
 general {{
@@ -73,11 +134,15 @@ audio {{
 """
 
 
+# --- Settings and API --------------------------------------------------------
+
 def fail(text):
+    """Print the message and exit with status 1."""
     sys.exit("pods: " + text)
 
 
 def settings():
+    """Read settings.json over the defaults. Unknown keys are preserved."""
     values = {"speakers": [], "buffer_ms": 2250, "loglevel": "log"}
     try:
         with open(SETTINGS) as f:
@@ -90,6 +155,7 @@ def settings():
 
 
 def save(values):
+    """Replace settings.json in one step, so a crash cannot leave half a file."""
     with open(SETTINGS + ".new", "w") as f:
         json.dump(values, f, indent=2, ensure_ascii=False)
         f.write("\n")
@@ -97,6 +163,11 @@ def save(values):
 
 
 def api(method, path, body=None):
+    """Call OwnTone's JSON API. Returns the decoded reply, or {} if empty.
+
+    Raises urllib.error.HTTPError or URLError; callers decide what is fatal.
+    https://owntone.github.io/owntone-server/json-api/
+    """
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(API + path, data=data, method=method)
     # Never send this through a web proxy
@@ -109,7 +180,11 @@ def api(method, path, body=None):
 # --- Processes -------------------------------------------------------------
 
 def running(pidfile, name):
-    """The pid in pidfile, if that process is still ours."""
+    """The pid in pidfile, if that process is still ours, else None.
+
+    A pid file can be stale and its number reused by an unrelated program, so
+    the command line must contain engine/usr/<name>. Zombies count as dead.
+    """
     try:
         with open(pidfile) as f:
             pid = int(f.read())
@@ -124,6 +199,11 @@ def running(pidfile, name):
 
 
 def spawn(command, pidfile, log):
+    """Start a child that outlives this command, and record its pid.
+
+    Output is appended to log. start_new_session keeps Ctrl-C and closing the
+    Terminal window's process group from stopping it.
+    """
     with open(log, "a") as out:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                    start_new_session=True)
@@ -133,6 +213,7 @@ def spawn(command, pidfile, log):
 
 
 def stop(pidfile, name):
+    """SIGTERM, wait up to 10 s, then SIGKILL. Safe if nothing is running."""
     pid = running(pidfile, name)
     if pid:
         os.kill(pid, signal.SIGTERM)
@@ -140,13 +221,17 @@ def stop(pidfile, name):
             if not running(pidfile, name):
                 break
             time.sleep(0.1)
-        else:
+        else:  # for/else: runs only if the loop never hit "break"
             os.kill(pid, signal.SIGKILL)
     if os.path.exists(pidfile):
         os.remove(pidfile)
 
 
 def start_engine():
+    """Make sure the engine is running and has finished scanning. Idempotent.
+
+    Config changes take effect only here, so they need "off" then "on".
+    """
     if running(ENGINE_PID, "sbin/owntone"):
         return
     binary = os.path.join(USR, "sbin/owntone")
@@ -164,9 +249,13 @@ def start_engine():
             text += "\n" + f.read()
     with open(CONF, "w") as f:
         f.write(text)
+    # -f stay in the foreground, -c config, -P pid/lock file. The --mdns-no-*
+    # flags stop it advertising services that other apps would discover
     process = spawn([binary, "-f", "-c", CONF, "-P", os.path.join(ENGINE, "owntone.lock"),
                      "--mdns-no-rsp", "--mdns-no-daap", "--mdns-no-cname", "--mdns-no-web"],
                     ENGINE_PID, os.path.join(ENGINE, "owntone.out"))
+    # Ready means: the API answers and the library scan (which finds the pipe)
+    # is over. Errors while it is still coming up are expected
     for _ in range(100):
         if process.poll() is not None:
             show_log()
@@ -184,12 +273,21 @@ def start_engine():
 # --- Speakers --------------------------------------------------------------
 
 def speakers():
+    """OwnTone's current AirPlay outputs, sorted by name.
+
+    Each has at least: id, name, type, selected, volume, needs_auth_key,
+    has_password.
+    """
     found = [o for o in api("GET", "outputs")["outputs"] if o["type"].startswith("AirPlay")]
     return sorted(found, key=lambda o: o["name"].casefold())
 
 
 def discover(wanted=None, seconds=12):
-    """Wait until every wanted id is there, or until the list stops growing."""
+    """Wait until every wanted id is there, or until the list stops growing.
+
+    Speakers appear one by one over several seconds. With no "wanted", give up
+    waiting once the count has held for 3 s (6 checks, 0.5 s apart).
+    """
     last, still = -1, 0
     for _ in range(seconds * 2):
         found = speakers()
@@ -206,7 +304,10 @@ def discover(wanted=None, seconds=12):
 
 
 def chosen():
-    """The chosen speakers that are on the network now."""
+    """The chosen speakers that are on the network now.
+
+    Missing ones are reported and skipped; exits only if none are found.
+    """
     picks = settings()["speakers"]
     if not picks:
         fail("no speakers chosen yet. Run ./pods list, then ./pods pick 1 2 3 ...")
@@ -222,12 +323,14 @@ def chosen():
 
 def select(outputs):
     """Turn on exactly these speakers. Report, and carry on without, any that refuse."""
+    # Start from nothing, so a speaker left on from before is not kept
     api("PUT", "outputs/set", {"outputs": []})
     working = []
     volumes = saved_volumes()
     for o in outputs:
         reason = "the speaker did not accept the connection"
         try:
+            # Selecting can report success without connecting: read it back
             # The engine forgets volumes and falls back to 50, so set it before any sound
             api("PUT", "outputs/" + o["id"], {"volume": volumes[o["id"]]})
             api("PUT", "outputs/" + o["id"], {"selected": True})
@@ -246,6 +349,7 @@ def select(outputs):
 
 
 def saved_volumes():
+    """{speaker id: volume} for the chosen speakers."""
     return {p["id"]: p.get("volume", FIRST_VOLUME) for p in settings()["speakers"]}
 
 
@@ -259,6 +363,10 @@ def remember_volumes():
 
 
 def report(outputs):
+    """Print what each speaker is doing. True only if all are still playing.
+
+    It is the engine's view. A speaker can be connected and still silent.
+    """
     ids = {o["id"] for o in outputs}
     time.sleep(6)  # Connections and the start buffer
     state = {o["id"]: o for o in speakers()}
@@ -271,6 +379,10 @@ def report(outputs):
 
 
 def feed(*args):
+    """Replace whatever is feeding the pipe with "podtap <args> <pipe>".
+
+    Exits if podtap dies within 1 s, after printing its message.
+    """
     stop(CAPTURE_PID, "bin/podtap")
     api("PUT", "player/stop")
     open(CAPTURE_LOG, "w").close()
@@ -285,6 +397,11 @@ def feed(*args):
 # --- Mac sound output ------------------------------------------------------
 
 def switcher(*args):
+    """Run SwitchAudioSource. Returns (exit status, output).
+
+    Options used: -c current device, -a list all, -t input|output, -s select.
+    The Homebrew path is a fallback for shells without it on PATH.
+    """
     program = shutil.which("SwitchAudioSource") or "/opt/homebrew/bin/SwitchAudioSource"
     try:
         result = subprocess.run([program] + list(args), stdout=subprocess.PIPE,
@@ -295,6 +412,7 @@ def switcher(*args):
 
 
 def restore_output():
+    """Undo the output switch made by "on", if there was one."""
     if not os.path.exists(PREVIOUS):
         return
     with open(PREVIOUS) as f:
@@ -310,6 +428,7 @@ def restore_output():
 
 
 def hook(name):
+    """Run hooks/<name> if it is executable. Its exit status is ignored."""
     path = os.path.join(ROOT, "hooks", name)
     if os.access(path, os.X_OK):
         subprocess.run([path], cwd=ROOT)
@@ -318,6 +437,7 @@ def hook(name):
 # --- Commands --------------------------------------------------------------
 
 def cmd_list(args):
+    """Show speakers and remember their numbering for "pick". Starts the engine."""
     start_engine()
     picks = {p["id"] for p in settings()["speakers"]}
     found = discover()
@@ -344,6 +464,7 @@ def cmd_list(args):
 
 
 def cmd_pick(args):
+    """Save the chosen speakers, keeping volumes already set. Does not connect."""
     values = settings()
     listed = values.get("listed") or fail("run ./pods list first.")
     if args == ["all"]:
@@ -368,6 +489,7 @@ def cmd_pick(args):
 
 
 def cmd_tone(args):
+    """Chime on the chosen speakers, together or one at a time (--each)."""
     if running(CAPTURE_PID, "bin/podtap"):
         fail("sound is already being sent. Run ./pods off first.")
     start_engine()
@@ -376,6 +498,8 @@ def cmd_tone(args):
     good = True
     try:
         for group in rounds:
+            # With --each, one refusing speaker must not stop the others, so
+            # catch the exit that select() raises
             try:
                 group = select(group)
             except SystemExit:
@@ -398,6 +522,11 @@ def cmd_tone(args):
 
 
 def cmd_on(args):
+    """Send the Mac's sound to the chosen speakers.
+
+    Order matters: engine, speakers, capture, and only then switch the Mac's
+    output. A failure before the last step leaves the Mac's sound as it was.
+    """
     if switcher("-a", "-t", "input")[1].splitlines().count(BLACKHOLE) == 0:
         fail('the audio device "%s" is missing.' % BLACKHOLE)
     start_engine()
@@ -421,6 +550,7 @@ def cmd_on(args):
 
 
 def cmd_off(args):
+    """Stop both processes and restore sound output. Safe to run at any time."""
     stop(CAPTURE_PID, "bin/podtap")
     if running(ENGINE_PID, "sbin/owntone"):
         try:
@@ -435,6 +565,7 @@ def cmd_off(args):
 
 
 def cmd_vol(args):
+    """Save the volume, and apply it now to speakers the engine can see."""
     if not args or not args[0].isdigit() or int(args[0]) > 100:
         fail("give a volume from 0 to 100, for example: ./pods vol 30")
     name = " ".join(args[1:]).casefold()
@@ -453,6 +584,7 @@ def cmd_vol(args):
 
 
 def cmd_status(args):
+    """Report processes, player state and selected speakers. Starts nothing."""
     engine = bool(running(ENGINE_PID, "sbin/owntone"))
     state = {
         "engine": engine,
@@ -475,6 +607,7 @@ def cmd_status(args):
 
 
 def show_log(lines=40):
+    """Print the last lines of each non-empty log."""
     for path in (LOG, os.path.join(ENGINE, "owntone.out"), CAPTURE_LOG):
         if os.path.exists(path) and os.path.getsize(path):
             print("--- %s" % os.path.relpath(path, ROOT))
@@ -483,10 +616,12 @@ def show_log(lines=40):
 
 
 def cmd_log(args):
+    """Print the end of each log."""
     show_log()
 
 
 def main():
+    """Dispatch to cmd_<word>; anything unknown prints the help text."""
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     handler = globals().get("cmd_" + command)
     if not handler:

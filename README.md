@@ -83,6 +83,10 @@ Settings apply the next time the engine starts: `./pods off`, then `./pods on`.
    it as `patches/name.patch`.
 4. Run `./install.sh` again.
 
+## Contributing
+
+See `CONTRIBUTING.md`. SIMs: also read `AGENTS.md`.
+
 ## Remove
 
 `./pods off`, then delete this folder. The Homebrew packages stay; other software
