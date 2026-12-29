@@ -155,8 +155,36 @@ class MenuBarApp(unittest.TestCase):
         return next((line.split(" = ", 1)[1] for line in out.splitlines()
                      if line.strip().startswith("responsible path")), out[-500:])
 
+    def allow_microphone(self):
+        """Answer macOS's question the way a person would, if it is asked."""
+        script = '''
+            tell application "System Events"
+              set seen to ""
+              repeat with p in (every process whose visible is true or background only is true)
+                try
+                  repeat with w in windows of p
+                    set found to name of every button of w
+                    set seen to seen & (name of p) & ": " & (found as text) & linefeed
+                    if found contains "Allow" then
+                      click button "Allow" of w
+                      return "allowed"
+                    end if
+                  end repeat
+                end try
+              end repeat
+              return seen
+            end tell'''
+        for _ in range(5):
+            out = subprocess.run(["osascript", "-e", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 universal_newlines=True).stdout
+            print("\nprompt:", out.strip(), "| log:", self.p.read("engine/app.log").strip())
+            if "microphone is" in self.p.read("engine/app.log"):
+                return
+            time.sleep(1)
+
     def test_sending_starts_with_the_app(self):
         self.ok("login", "play")
+        self.allow_microphone()
         self.wait_for(lambda: self.status()["capture"], "sound at login")
 
     def test_crash_brings_the_app_back(self):

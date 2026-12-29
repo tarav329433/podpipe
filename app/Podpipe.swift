@@ -35,6 +35,11 @@ func pods(_ arguments: [String]) -> Process {
     return process
 }
 
+/// One line in engine/app.log, which "./pods log" shows, also over SSH.
+func log(_ text: String) {
+    FileHandle.standardError.write(Data("\(Date()) app: \(text)\n".utf8))
+}
+
 /// The parts of "./pods status --json" used here.
 struct Status: Decodable {
     struct Speaker: Decodable {
@@ -62,7 +67,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startAgent()
         // Ask now, in our own name, rather than when the first sound is due. The
         // answer covers podtap, because we are the app responsible for it
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            log("asking for the microphone; sending at login waits for the answer")
+        }
         AVCaptureDevice.requestAccess(for: .audio) { allowed in
+            log("the microphone is \(allowed ? "allowed" : "refused")")
             DispatchQueue.main.async {
                 if allowed {
                     self.run(["_resume"])
@@ -114,6 +123,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             DispatchQueue.main.async {
                 self.working = false
+                if failed { log("\(arguments.joined(separator: " ")) failed:\n\(text)") }
                 self.problem = failed ? text.trimmingCharacters(in: .whitespacesAndNewlines) : nil
                 self.refresh()
                 if failed && clicked {

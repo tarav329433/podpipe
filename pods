@@ -1028,6 +1028,8 @@ def cmd_login(args):
     print("at login: %s" % {"off": "nothing starts", "on": "the menu bar app starts",
                             "play": "the menu bar app starts, and starts sending"}[state])
     print("app:      %s" % ("running" if app_running() else "not running"))
+    if args in (["on"], ["play"]):
+        print("If macOS asks about the microphone or the local network, on the Mac's own screen, allow it.")
 
 
 def cmd__resume(args):
