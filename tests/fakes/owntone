@@ -15,6 +15,8 @@ PODS_FAKE_DIR (environment; FAKE_DIR below) is a folder shared with the test:
                    "pairing": true    never becomes selected, wants pairing
                    "drops": true      deselects itself once sound arrives
                    "password": true}]
+  blocked        while this file exists, connecting to any speaker fails at once
+                 with HTTP 400, as when macOS blocks the local network
   crash          if this file exists, exit at once with an error
   events.jsonl   written here: one JSON object for each thing that happened
 """
@@ -109,6 +111,11 @@ class Handler(BaseHTTPRequestHandler):
             if not output:
                 return self.reply(code=404)
             quirk = quirks[output["id"]]
+            if body.get("selected") and os.path.exists(os.path.join(FAKE_DIR, "blocked")):
+                event("blocked", name=output["name"])
+                return self.reply(code=400)
+            if body.get("selected") is False:
+                output["selected"] = False
             if "volume" in body:
                 output["volume"] = body["volume"]
                 event("volume", name=output["name"], volume=body["volume"])

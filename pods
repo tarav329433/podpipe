@@ -8,6 +8,8 @@
   ./pods off               stop, and put the Mac's sound output back
   ./pods vol 30            set the volume of every chosen speaker (0-100)
   ./pods vol 30 Kitchen    set one speaker
+  ./pods add Kitchen       also use this speaker, at once if sound is being sent
+  ./pods drop Kitchen      stop using it; the others play on
   ./pods login on          put podpipe in the menu bar, now and at every login
   ./pods login play        the same, and start sending whenever that app starts
   ./pods login off         undo that
@@ -73,6 +75,9 @@ for tone or on to finish; it interrupts them. status and log never wait.
 #   engine/Podpipe.app      the menu bar app, built by install.sh
 #   ~/Library/LaunchAgents/io.github.tarav329433.podpipe.plist   starts it at login
 #   engine/owntone.log, engine/owntone.out, engine/podtap.log
+#   engine/app.log          the app's permissions, and commands of its that failed
+#   engine/pods.log         every command that changed something: when, from where,
+#                           exit status, how long it took, and what interrupted what
 #
 # RULES TO KEEP
 #   - Python standard library only. It must run with the python3 that Apple's
@@ -127,6 +132,7 @@ ENGINE_PID = os.path.join(ENGINE, "owntone.pid")
 CAPTURE_PID = os.path.join(ENGINE, "podtap.pid")
 PREVIOUS = os.path.join(ENGINE, "previous-output")
 PREVIOUS_VOLUME = os.path.join(ENGINE, "previous-volume")
+HISTORY = os.path.join(ENGINE, "pods.log")
 LOCK = os.path.join(ROOT, ".pods.lock")
 SOCKET = os.path.join(ENGINE, "agent.sock")
 APP = os.path.join(ENGINE, "Podpipe.app")
@@ -151,6 +157,11 @@ UNLOCKED = {"status", "log", "_follow", "_agent"}
 VIA_APP = {"list", "tone", "on", "off"}
 # Exit status when the lock stayed busy (EX_TEMPFAIL: "try again later")
 BUSY = 75
+# Exit status after Ctrl-C, SIGTERM or "off". The app takes it as "as you wished"
+# rather than as a fault. 130 is what shells use for Ctrl-C
+INTERRUPTED = 130
+# Seconds to go on trying when no speaker can be reached. See select()
+NETWORK_WAIT = 30
 # Volume (0-100) for a speaker chosen for the first time. Deliberately low
 FIRST_VOLUME = 20
 
@@ -194,6 +205,22 @@ audio {{
 def fail(text):
     """Print the message and exit with status 1."""
     sys.exit("pods: " + text)
+
+
+def command_source():
+    return "ssh" if os.environ.get("SSH_CONNECTION") else "local"
+
+
+def record(text):
+    """Add a line to engine/pods.log. Never fails: it is only for people."""
+    # _agent passes on where a command really came from
+    source = os.environ.get("PODS_SOURCE") or ("app" if os.environ.get("PODS_DIRECT") else command_source())
+    with contextlib.suppress(OSError):
+        # Start again at 500 kB, keeping one older file
+        if os.path.exists(HISTORY) and os.path.getsize(HISTORY) > 500000:
+            os.replace(HISTORY, HISTORY + ".old")
+        with open(HISTORY, "a") as f:
+            f.write("%s [%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), source, text))
 
 
 def settings():
@@ -282,6 +309,7 @@ def take_lock(command):
         if (command == "off" and name not in (None, "off", "install.sh")
                 and pid not in interrupted and is_pods(pid)):
             interrupted.add(pid)
+            record("off interrupts %s (process %s)" % (name, pid))
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
         if time.monotonic() >= deadline:
@@ -481,31 +509,95 @@ def chosen(seconds=12):
     return found
 
 
+def connect(speaker, volume):
+    """Turn one speaker on. Returns (None, False), or (why not, worth retrying)."""
+    reason = "the speaker did not accept the connection"
+    path = "outputs/" + speaker["id"]
+    try:
+        # The engine forgets volumes and falls back to 50, so set it before any sound
+        api("PUT", path, {"volume": volume})
+        api("PUT", path, {"selected": True})
+        # Selecting can report success without connecting: read it back
+        now = api("GET", path)
+    except urllib.error.HTTPError as e:
+        return "%s (HTTP %d)" % (reason, e.code), True
+    if now["selected"]:
+        return None, False
+    if now.get("needs_auth_key"):
+        reason = "it wants pairing. In the Home app: Home Settings > Speakers & TV > Anyone On the Same Network"
+    return reason, False
+
+
 def select(outputs):
-    """Turn on exactly these speakers. Report, and carry on without, any that refuse."""
-    # Start from nothing, so a speaker left on from before is not kept
-    api("PUT", "outputs/set", {"outputs": []})
-    working = []
+    """Turn on exactly these speakers. Report, and carry on without, any that refuse.
+
+    The first time the app connects to anything, macOS asks whether it may use the
+    local network, and refuses at once until that is answered. All speakers then
+    fail together, within a second. So in the app, when all fail, keep trying for a
+    while. It needs PODS_DIRECT because from Terminal macOS does not ask.
+    """
+    deadline = time.monotonic() + (NETWORK_WAIT if os.environ.get("PODS_DIRECT") else 0)
     volumes = saved_volumes()
-    for o in outputs:
-        reason = "the speaker did not accept the connection"
-        try:
-            # Selecting can report success without connecting: read it back
-            # The engine forgets volumes and falls back to 50, so set it before any sound
-            api("PUT", "outputs/" + o["id"], {"volume": volumes[o["id"]]})
-            api("PUT", "outputs/" + o["id"], {"selected": True})
-            now = api("GET", "outputs/" + o["id"])
-            if now["selected"]:
+    told = False
+    while True:
+        # Start from nothing, so a speaker left on from before is not kept
+        api("PUT", "outputs/set", {"outputs": []})
+        working, problems, retry = [], [], True
+        for o in outputs:
+            reason, transient = connect(o, volumes[o["id"]])
+            if reason is None:
                 working.append(o)
-                continue
-            if now.get("needs_auth_key"):
-                reason = "it wants pairing. In the Home app: Home Settings > Speakers & TV > Anyone On the Same Network"
-        except urllib.error.HTTPError as e:
-            reason = "%s (HTTP %d)" % (reason, e.code)
-        print("  could not use %s: %s" % (o["name"], reason))
+            else:
+                problems.append("  could not use %s: %s" % (o["name"], reason))
+                retry = retry and transient
+        if working or not retry or time.monotonic() > deadline:
+            break
+        if not told:
+            record("no speaker could be reached; waiting in case macOS is asking about the local network")
+            print("  No speaker can be reached yet. If macOS is asking about the local network, on the Mac's "
+                  "screen, allow it.", flush=True)
+            told = True
+        time.sleep(1)
+    for line in problems:
+        print(line)
     if not working:
-        fail("no speaker could be used. See ./pods log")
+        fail("no speaker could be used." + (
+            " If all of them failed, macOS may be blocking Podpipe: check System Settings > "
+            "Privacy & Security > Local Network." if told else " See ./pods log"))
     return working
+
+
+def this_mac():
+    """This computer's own name as an AirPlay speaker, or "" if unknown.
+
+    A Mac can receive AirPlay too. Sending its sound to itself would go round and
+    round: what it receives, it plays into BlackHole, which is sent again.
+    """
+    if not shutil.which("scutil"):
+        return ""
+    return subprocess.run(["scutil", "--get", "ComputerName"], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, universal_newlines=True).stdout.strip()
+
+
+def match_listed(listed, names, choosing=True):
+    """The speakers in listed meant by these numbers, names or ids. Fails if unclear.
+
+    choosing: refuse this Mac. Not so for "drop", which must be able to undo it.
+    """
+    mine = this_mac() if choosing else None
+    found = []
+    for a in names:
+        if a.isdigit() and 1 <= int(a) <= len(listed):
+            match = [listed[int(a) - 1]]
+        else:
+            match = [p for p in listed if p["name"].casefold() == a.casefold() or p["id"] == a]
+        if len(match) != 1:
+            fail("'%s' does not match one speaker in ./pods list." % a)
+        if match[0]["name"] == mine:
+            fail("'%s' is this Mac. Its sound would go round in a loop." % mine)
+        if match[0] not in found:
+            found += match
+    return found
 
 
 def saved_volumes():
@@ -718,7 +810,8 @@ def ask_agent(args):
     if s is None:
         return None
     sys.stdout.flush()
-    request = json.dumps({"args": args, "wait": os.environ.get("PODS_WAIT")}).encode()
+    request = json.dumps({"args": args, "wait": os.environ.get("PODS_WAIT"),
+                          "source": command_source()}).encode()
     socket.send_fds(s, [request], [1, 2])
     try:
         reply = s.recv(16)
@@ -756,7 +849,7 @@ def cmd__agent(args):
                 if len(files) != 2 or request["args"][0] not in VIA_APP:
                     return
                 # PODS_DIRECT: run it there, rather than ask the app again
-                env = dict(os.environ, PODS_DIRECT="1")
+                env = dict(os.environ, PODS_DIRECT="1", PODS_SOURCE=str(request.get("source")))
                 if request.get("wait"):
                     env["PODS_WAIT"] = request["wait"]
                 process = subprocess.Popen([sys.executable, os.path.join(ROOT, "pods")] + request["args"],
@@ -826,12 +919,15 @@ def cmd_list(args):
                            "chosen": o["id"] in picks, "needs_pairing": o["needs_auth_key"]}
                           for n, o in enumerate(found, 1)], indent=2, ensure_ascii=False))
         return
+    mine = this_mac()
     for n, o in enumerate(found, 1):
         notes = [o["type"]]
         if o["needs_auth_key"]:
             notes.append("wants pairing")
         if o["has_password"]:
             notes.append("has a password")
+        if o["name"] == mine:
+            notes.append("this Mac, cannot be chosen")
         print("%3d %s %-28s %s" % (n, "*" if o["id"] in picks else " ", o["name"], ", ".join(notes)))
     print("\nChoose with: ./pods pick 1 2 3 ...   (* = chosen now)")
 
@@ -841,17 +937,8 @@ def cmd_pick(args):
     values = settings()
     listed = values.get("listed") or fail("run ./pods list first.")
     if args == ["all"]:
-        args = [str(n) for n in range(1, len(listed) + 1)]
-    picks = []
-    for a in args:
-        if a.isdigit() and 1 <= int(a) <= len(listed):
-            match = [listed[int(a) - 1]]
-        else:
-            match = [p for p in listed if p["name"].casefold() == a.casefold()]
-        if len(match) != 1:
-            fail("'%s' does not match one speaker in ./pods list." % a)
-        if match[0] not in picks:
-            picks += match
+        args = [str(n) for n, p in enumerate(listed, 1) if p["name"] != this_mac()]
+    picks = match_listed(listed, args)
     if not picks:
         fail("choose at least one, for example: ./pods pick 1 2 3")
     old = saved_volumes()
@@ -859,6 +946,77 @@ def cmd_pick(args):
     save(values)
     for p in values["speakers"]:
         print("  %-28s volume %d" % (p["name"], p["volume"]))
+
+
+def sending():
+    """True while "on" is in force (so not during a chime)."""
+    return bool(running(CAPTURE_PID, "bin/podtap") and running(ENGINE_PID, "sbin/owntone")
+                and any(o["selected"] for o in speakers()) and switcher("-c", "-t", "output")[1] == BLACKHOLE)
+
+
+def follow_speakers():
+    """Put the Mac's slider at the loudest speaker, after changing speakers.
+
+    It must come after the speakers: see cmd__follow. This also unmutes, so don't
+    call it for a muted group unless a volume was asked for.
+    """
+    playing = [o["volume"] for o in speakers() if o["selected"]]
+    if playing and os.path.exists(PREVIOUS_VOLUME):
+        slider(max(playing) / 100)
+
+
+def cmd_add(args):
+    """Choose more speakers. While sending, connect them without disturbing the rest."""
+    values = settings()
+    if not args:
+        fail("name a speaker, for example: ./pods add Kitchen")
+    new = match_listed(values.get("listed") or fail("run ./pods list first."), args)
+    old = saved_volumes()
+    live = sending()
+    playing = {o["id"]: o["volume"] for o in speakers() if o["selected"]} if live else {}
+    good = True
+    for p in new:
+        volume = old.get(p["id"], FIRST_VOLUME)
+        # One that is chosen but has dropped out is connected again
+        if live and p["id"] not in playing:
+            # Joining a muted group must not make a sound
+            reason, _ = connect(p, volume if any(playing.values()) else 0)
+            if reason:
+                print("  could not use %s: %s" % (p["name"], reason))
+                good = False
+                continue
+        if p["id"] not in old:
+            values["speakers"].append(dict(p, volume=volume))
+        print("  %-28s in use, volume %d" % (p["name"], volume))
+    save(values)
+    if any(playing.values()):
+        follow_speakers()
+    if not good:
+        sys.exit(1)
+
+
+def cmd_drop(args):
+    """Choose fewer speakers. While sending, the rest play on."""
+    values = settings()
+    if not args:
+        fail("name a speaker, for example: ./pods drop Kitchen")
+    # Numbers mean what "list" showed. A chosen speaker may be missing from it
+    listed = values.get("listed", [])
+    known = {p["id"] for p in listed}
+    everyone = listed + [p for p in values["speakers"] if p["id"] not in known]
+    gone = {p["id"] for p in match_listed(everyone, args, choosing=False)}
+    rest = [p for p in values["speakers"] if p["id"] not in gone]
+    live = sending()
+    if live and not rest:
+        fail("that is the last speaker. To stop sending, use ./pods off")
+    if live:
+        playing = {o["id"]: o["volume"] for o in speakers() if o["selected"]}
+        for i in gone & set(playing):
+            api("PUT", "outputs/" + i, {"selected": False})
+        if any(playing.values()):
+            follow_speakers()
+    save(dict(values, speakers=rest))
+    print("Using: %s" % (", ".join(p["name"] for p in rest) or "no speakers"))
 
 
 def cmd_tone(args):
@@ -961,16 +1119,13 @@ def cmd_vol(args):
     for p in picks:
         p["volume"] = int(args[0])
     save(values)
-    live = {o["id"]: o for o in speakers()} if running(ENGINE_PID, "sbin/owntone") else {}
+    live = {o["id"] for o in speakers()} if running(ENGINE_PID, "sbin/owntone") else set()
     for p in picks:
         if p["id"] in live:
             api("PUT", "outputs/" + p["id"], {"volume": p["volume"]})
-            live[p["id"]]["volume"] = p["volume"]
         print("  %-28s volume %d" % (p["name"], p["volume"]))
-    # Bring the Mac's slider along. It must come after the speakers: see _follow
-    playing = [o["volume"] for o in live.values() if o["selected"]]
-    if playing and os.path.exists(PREVIOUS_VOLUME) and running(CAPTURE_PID, "bin/podtap"):
-        slider(max(playing) / 100)
+    if live and running(CAPTURE_PID, "bin/podtap"):
+        follow_speakers()
 
 
 def cmd_login(args):
@@ -993,6 +1148,7 @@ def cmd_login(args):
         # force now stay in force for the app
         env = {k: v for k, v in os.environ.items() if k == "PATH" or k.startswith("PODS_")}
         env.pop("PODS_DIRECT", None)
+        env.pop("PODS_SOURCE", None)
         plist = plistlib.dumps({
             "Label": LABEL,
             "ProgramArguments": [program],
@@ -1045,6 +1201,7 @@ def cmd__resume(args):
 def cmd_status(args):
     """Report processes, player state and selected speakers. Starts nothing."""
     engine = bool(running(ENGINE_PID, "sbin/owntone"))
+    values, picks, mine = settings(), saved_volumes(), this_mac()
     player, found = "stop", []
     if engine:
         try:
@@ -1057,6 +1214,9 @@ def cmd_status(args):
         "player": player,
         "speakers": [{"id": o["id"], "name": o["name"], "volume": o["volume"]}
                      for o in found if o["selected"]],
+        # Every speaker in the last "list", for choosing from
+        "choices": [{"id": p["id"], "name": p["name"], "chosen": p["id"] in picks, "this_mac": p["name"] == mine}
+                    for p in values.get("listed", [])],
         "app": app_running(),
         "login": login_state(),
     }
@@ -1076,7 +1236,7 @@ def cmd_status(args):
 
 def show_log(lines=40):
     """Print the last lines of each non-empty log."""
-    for path in (LOG, os.path.join(ENGINE, "owntone.out"), CAPTURE_LOG, os.path.join(ENGINE, "app.log")):
+    for path in (HISTORY, LOG, os.path.join(ENGINE, "owntone.out"), CAPTURE_LOG, os.path.join(ENGINE, "app.log")):
         if os.path.exists(path) and os.path.getsize(path):
             print("--- %s" % os.path.relpath(path, ROOT))
             with open(path, errors="replace") as f:
@@ -1107,11 +1267,25 @@ def main():
             if command == "on" and os.environ.get("SSH_CONNECTION"):
                 fail("over SSH this needs the menu bar app, or macOS records only silence. "
                      "Run ./pods login on once, with someone logged in at the Mac.")
-        if command not in UNLOCKED:
-            take_lock(command)
-        handler(sys.argv[2:])
+        if command in UNLOCKED:
+            return handler(sys.argv[2:])
+        take_lock(command)
+        began, status = time.monotonic(), 1
+        try:
+            handler(sys.argv[2:])
+            status = 0
+        except SystemExit as e:
+            # fail() puts its message where the status would be
+            status = "failed: " + e.code if isinstance(e.code, str) else e.code
+            raise
+        except KeyboardInterrupt:
+            status = "interrupted"
+            raise
+        finally:
+            record("%s -> %s (%.1f s)" % (" ".join(sys.argv[1:]), status, time.monotonic() - began))
     except KeyboardInterrupt:
-        sys.exit("\nStopped.")
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(INTERRUPTED)
     except (urllib.error.URLError, OSError) as e:
         fail("the engine did not respond as expected (%s). See ./pods log" % e)
 

@@ -98,7 +98,8 @@ Don't run the sound checks on someone's speakers without their say-so.
 - On a Mac with HomePods: `./pods on` from Terminal plays on all of them.
 - On GitHub's Mac, with stand-in speakers: the menu bar app, login, SSH and the
   volume slider.
-- Not yet tested: those four with real HomePods, and what happens when the Mac
+- On a Mac with HomePods, the menu bar toggle has connected and started playing.
+- Not yet tested: the rest of those with real HomePods, and what happens when the Mac
   sleeps or changes network while sending.
 - The simulated speakers use AirPlay 1. HomePods use AirPlay 2, so no automated
   test can show that an Apple update broke something.

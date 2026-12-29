@@ -55,12 +55,15 @@ BlackHole. `./pods off` puts it back.
     ./pods login off     undo that
     ./pods login         show which
 
-Click the speaker symbol in the menu bar to turn sending on or off. Right-click it
-for a menu.
+Click the speaker symbol in the menu bar to turn sending on or off. Right-click or
+Option-click it to choose speakers. Ticking one while sound is playing adds it at
+once, and the others play on. From a script: `./pods add Kitchen`, `./pods drop
+Kitchen`.
 
 The first time, macOS asks on the Mac's own screen whether Podpipe may use the
 microphone (BlackHole counts as one) and the local network. Allow both. It asks
-again after an update that changes the app.
+again after an update that changes the app. Until the local network is allowed, no
+speaker can be reached; `on` keeps trying for 30 seconds while you answer.
 
 With the app running, every command works over SSH:
 
@@ -69,6 +72,16 @@ With the app running, every command works over SSH:
 Someone must be logged in at the Mac's screen; it may be locked. Without the app,
 `./pods on` over SSH refuses, because macOS would record only silence.
 
+## When something goes wrong
+
+`./pods log` shows the end of every log. They are in `engine/`:
+
+- `pods.log`: each command, when and from where it came (`local`, `ssh` or `app`),
+  how it ended, and what interrupted it
+- `app.log`: the menu bar app's permissions and errors
+- `owntone.log`: the speakers
+- `podtap.log`: capturing the Mac's sound; empty when all is well
+
 ## Scripting
 
 - `./pods list --json` and `./pods status --json`
@@ -76,6 +89,7 @@ Someone must be logged in at the Mac's screen; it may be locked. Without the app
 - Commands take turns, so scripts can run them at the same time. One that has
   waited 120 seconds gives up with exit status 75 and changes nothing. Set
   `PODS_WAIT` to wait a different number of seconds, or 0 for not at all.
+- A command that was interrupted, by Ctrl-C or `./pods off`, exits with status 130.
 - `./pods off` does not wait for `on` or `tone` to finish. It interrupts them.
 - Executable files `hooks/after-on` and `hooks/after-off` run after those commands.
   To start Spotify with the speakers, put this in `hooks/after-on` and
