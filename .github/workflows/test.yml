@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false # Let one system finish when the other fails
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -57,7 +57,7 @@ jobs:
           PODPIPE_ENGINE=~/engine python3 -m unittest -v tests/test_real_engine.py
 
   mac:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
