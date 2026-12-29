@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Run a copy of ./pods with its long sleeps shortened: quick <pods> <arguments>.
+
+pods waits several seconds for real speakers to connect. The stand-ins need no
+such time. Polling stays at a rate that leaves slow test machines enough time.
+
+If INTERRUPT_SPAWN is set to a program name, SIGTERM arrives at the worst moment:
+just after pods has started that program and before it has recorded its pid.
+"""
+import os
+import runpy
+import signal
+import subprocess
+import sys
+import time
+
+real_sleep = time.sleep
+time.sleep = lambda s: real_sleep(0.1 if s == 0.5 else min(s, 0.5))
+
+real_popen = subprocess.Popen
+
+
+class Popen(real_popen):
+    def __init__(self, command, *args, **options):
+        super().__init__(command, *args, **options)
+        if os.path.basename(command[0]) == os.environ.get("INTERRUPT_SPAWN"):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+
+subprocess.Popen = Popen
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")

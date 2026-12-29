@@ -10,4 +10,8 @@ Rules that are easy to miss:
 - Do not run `./pods on`, `tone` or `vol` unless the user asks: they make sound
   in someone's home.
 - Do not add a `Signed-off-by` line for a person.
+- Run `python3 -m unittest discover tests` before every push. It is silent and
+  safe at any time.
+- `./pods` exit status 75 means another command is running. Wait and retry; never
+  delete `.pods.lock`, and never kill the other command.
 - Do not report something as tested unless you ran it.

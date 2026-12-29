@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Stand-in for SwitchAudioSource. Never touches this computer's sound.
+
+FAKE_DIR/output holds the name of the current output. FAKE_DIR/no-blackhole
+removes BlackHole; FAKE_DIR/no-switch makes every switch fail.
+"""
+import os
+import sys
+
+FAKE_DIR = os.environ["FAKE_DIR"]
+CURRENT = os.path.join(FAKE_DIR, "output")
+args = sys.argv[1:]
+if "-a" in args:
+    print("MacBook Pro Microphone")
+    if not os.path.exists(os.path.join(FAKE_DIR, "no-blackhole")):
+        print("BlackHole 2ch")
+elif "-c" in args:
+    with open(CURRENT) as f:
+        print(f.read())
+elif "-s" in args:
+    if os.path.exists(os.path.join(FAKE_DIR, "no-switch")):
+        sys.exit("could not switch")
+    with open(CURRENT, "w") as f:
+        f.write(args[args.index("-s") + 1])
+else:
+    sys.exit("fake SwitchAudioSource: unexpected arguments %s" % args)

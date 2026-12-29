@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Stand-in for OwnTone: the parts of its JSON API that ./pods uses, no AirPlay.
+
+It copies the real engine's behaviours that have caught us out:
+  - every speaker starts at volume 50, whatever was set last time
+  - selecting a speaker can "succeed" and leave it unselected
+  - it starts playing when bytes arrive in the named pipe
+
+If real OwnTone turns out to behave differently, correct it here too. The check
+on this file is tests/test_real_engine.py, which uses the real one.
+
+FAKE_DIR (environment) is a folder shared with the test:
+  speakers.json  read at start: [{"id", "name", and optionally
+                   "refuse": true     never becomes selected
+                   "pairing": true    never becomes selected, wants pairing
+                   "drops": true      deselects itself once sound arrives
+                   "password": true}]
+  crash          if this file exists, exit at once with an error
+  events.jsonl   written here: one JSON object for each thing that happened
+"""
+import json
+import os
+import re
+import select
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+FAKE_DIR = os.environ["FAKE_DIR"]
+LOCK = threading.RLock()
+
+
+def event(kind, **more):
+    with LOCK, open(os.path.join(FAKE_DIR, "events.jsonl"), "a") as f:
+        f.write(json.dumps(dict(more, event=kind)) + "\n")
+
+
+if os.path.exists(os.path.join(FAKE_DIR, "crash")):
+    sys.exit("fake engine: told to crash")
+
+with open(sys.argv[sys.argv.index("-c") + 1]) as f:
+    config = f.read()
+port = int(re.search(r"^\tport = (\d+)", config, re.M).group(1))
+library = re.search(r'directories = \{ "(.*)" \}', config).group(1)
+with open(os.path.join(FAKE_DIR, "speakers.json")) as f:
+    quirks = {s["id"]: s for s in json.load(f)}
+outputs = {i: {"id": i, "name": s["name"], "type": "AirPlay 2", "selected": False,
+               "volume": 50, "needs_auth_key": bool(s.get("pairing")),
+               "has_password": bool(s.get("password"))} for i, s in quirks.items()}
+player = {"state": "stop"}
+
+
+def read_pipe():
+    """Read and discard sound, as playing does."""
+    pipe = os.open(os.path.join(library, "mac"), os.O_RDONLY | os.O_NONBLOCK)
+    while True:
+        select.select([pipe], [], [], 1)
+        try:
+            data = os.read(pipe, 65536)
+        except BlockingIOError:
+            continue
+        if not data:  # Nobody has the pipe open for writing
+            time.sleep(0.02)
+            continue
+        with LOCK:
+            if player["state"] != "play":
+                player["state"] = "play"
+                event("play", selected=[o["name"] for o in outputs.values() if o["selected"]])
+            for i, o in outputs.items():
+                if quirks[i].get("drops"):
+                    o["selected"] = False
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, body=None, code=200):
+        data = b"" if body is None else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        with LOCK:
+            if self.path == "/api/outputs":
+                return self.reply({"outputs": list(outputs.values())})
+            if self.path == "/api/library":
+                return self.reply({"updating": False})
+            if self.path == "/api/player":
+                return self.reply(player)
+            output = outputs.get(self.path.rpartition("/")[2])
+            return self.reply(output) if output else self.reply(code=404)
+
+    def do_PUT(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        with LOCK:
+            if self.path == "/api/player/stop":
+                player["state"] = "stop"
+                return self.reply(code=204)
+            if self.path == "/api/outputs/set":
+                for i, o in outputs.items():
+                    o["selected"] = i in body["outputs"]
+                return self.reply(code=204)
+            output = outputs.get(self.path.rpartition("/")[2])
+            if not output:
+                return self.reply(code=404)
+            quirk = quirks[output["id"]]
+            if "volume" in body:
+                output["volume"] = body["volume"]
+                event("volume", name=output["name"], volume=body["volume"])
+            if body.get("selected") and not (quirk.get("refuse") or quirk.get("pairing")):
+                output["selected"] = True
+                event("select", name=output["name"], volume=output["volume"])
+            return self.reply(code=204)
+
+
+threading.Thread(target=read_pipe, daemon=True).start()
+server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+event("start", pid=os.getpid())
+server.serve_forever()

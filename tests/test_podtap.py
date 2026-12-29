@@ -1,0 +1,99 @@
+"""Tests for src/podtap.c. Compiles it into a temporary folder; makes no sound.
+
+Needs a C compiler. On a Mac this also compiles and links the capture half
+against Apple's frameworks, but it does not record: that needs BlackHole and
+microphone permission, so it is checked by hand with ./pods on.
+"""
+import array
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+RATE = 44100
+
+
+def compile_podtap(target):
+    command = ["cc", "-O2", "-Wall", "-Werror", "-o", target, os.path.join(REPO, "src/podtap.c")]
+    if sys.platform == "darwin":
+        command += ["-framework", "AudioToolbox", "-framework", "CoreFoundation"]
+    else:
+        command += ["-lm"]
+    subprocess.run(command, check=True)
+
+
+@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+class Podtap(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.mkdtemp(prefix="podtap-test-")
+        cls.addClassCleanup(shutil.rmtree, cls.folder)
+        cls.program = os.path.join(cls.folder, "podtap")
+        compile_podtap(cls.program)
+
+    def tone(self):
+        pipe = os.path.join(self.folder, self.id())
+        os.mkfifo(pipe)
+        process = subprocess.Popen([self.program, "--tone", pipe])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return pipe, process
+
+    @staticmethod
+    def read_frames(f, seconds):
+        """Returns (left, right) sample lists."""
+        samples = array.array("h", f.read(int(seconds * RATE) * 4))
+        return samples[0::2], samples[1::2]
+
+    def test_chime_format_pitch_level_and_pace(self):
+        pipe, _ = self.tone()
+        with open(pipe, "rb") as f:
+            self.read_frames(f, 0.5)  # Past any start-up burst
+            began = time.monotonic()
+            self.read_frames(f, 1.5)
+            took = time.monotonic() - began
+            left, right = self.read_frames(f, 0.2)  # Exactly 2 s in: the first note
+        self.assertEqual(left, right)
+        self.assertTrue(4000 < max(left) < 24000, max(left))
+        rising = sum(1 for a, b in zip(left, left[1:]) if a < 0 <= b)
+        self.assertAlmostEqual(rising / 0.2, 659, delta=10)
+        # Real time, not as fast as possible. Wide, because test machines stall
+        self.assertTrue(1.2 < took < 2.5, took)
+
+    def test_survives_a_reader_that_leaves_and_stays_frame_aligned(self):
+        pipe, process = self.tone()
+        for _ in range(5):
+            with open(pipe, "rb", buffering=0) as f:
+                f.read(1001)  # Leave in the middle of a frame
+            # Let podtap notice. If a new reader came before its next write, it
+            # would get what the kernel had kept, from the middle of a frame.
+            # podtap cannot prevent that; OwnTone reads whole frames
+            time.sleep(0.1)
+        with open(pipe, "rb") as f:
+            left, right = self.read_frames(f, 2)
+        self.assertIsNone(process.poll())
+        self.assertTrue(any(left))
+        self.assertEqual(left, right)
+
+    def test_refuses_to_write_into_an_ordinary_file(self):
+        path = os.path.join(self.folder, "ordinary")
+        with open(path, "w") as f:
+            f.write("keep")
+        result = subprocess.run([self.program, "--tone", path], stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"not a named pipe", result.stderr)
+        with open(path) as f:
+            self.assertEqual(f.read(), "keep")
+
+    def test_wrong_arguments(self):
+        result = subprocess.run([self.program], stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"usage:", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

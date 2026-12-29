@@ -49,6 +49,10 @@ BlackHole. `./pods off` puts it back.
 
 - `./pods list --json` and `./pods status --json`
 - Exit status 0 means the command worked on every chosen speaker.
+- Commands take turns, so scripts can run them at the same time. One that has
+  waited 120 seconds gives up with exit status 75 and changes nothing. Set
+  `PODS_WAIT` to wait a different number of seconds, or 0 for not at all.
+- `./pods off` does not wait for `on` or `tone` to finish. It interrupts them.
 - Executable files `hooks/after-on` and `hooks/after-off` run after those commands.
   To start Spotify with the speakers, put this in `hooks/after-on` and
   `chmod +x` it:

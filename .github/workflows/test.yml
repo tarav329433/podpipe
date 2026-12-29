@@ -1,0 +1,55 @@
+# Runs the tests on GitHub's machines for every push and pull request.
+# Results: the Actions tab of the repo, or the tick or cross beside each commit.
+#
+#   quick    stand-ins for the engine and speakers, on Linux and on a Mac. On the
+#            Mac it also compiles podtap's capture half with Apple's frameworks.
+#   engine   the real OwnTone sending to six simulated AirPlay speakers (Linux)
+#
+# Not covered: install.sh from end to end, recording from BlackHole, and real
+# HomePods. Those need someone's Mac; see CONTRIBUTING.md.
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch: # Adds a "Run workflow" button
+
+permissions:
+  contents: read # The tests never write to the repo
+
+jobs:
+  quick:
+    strategy:
+      fail-fast: false # Let one system finish when the other fails
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash -n install.sh
+      # /usr/bin/python3 is what people have: on a Mac, Apple's own older version
+      - run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -v tests
+
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # The first line builds OwnTone, the second runs it with simulated speakers
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config gperf bison flex gettext xz-utils libunistring-dev libconfuse-dev libplist-dev libevent-dev libgcrypt20-dev libjson-c-dev libprotobuf-c-dev libsodium-dev libsqlite3-dev libcurl4-openssl-dev libavahi-client-dev libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev libswscale-dev \
+            avahi-daemon shairport-sync
+      # Built again only when something that affects it changes
+      - uses: actions/cache@v6
+        id: engine
+        with:
+          path: ~/engine
+          key: engine-${{ runner.os }}-24.04-${{ hashFiles('versions.env', 'tests/build_engine_linux.sh', 'patches/**') }}
+      - if: steps.engine.outputs.cache-hit != 'true'
+        run: tests/build_engine_linux.sh ~/engine
+      - run: |
+          sudo systemctl stop shairport-sync || true # The package may start its own speaker
+          sudo systemctl start avahi-daemon
+          PODPIPE_ENGINE=~/engine python3 -m unittest -v tests/test_real_engine.py

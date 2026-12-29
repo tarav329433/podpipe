@@ -28,6 +28,21 @@ fail() { printf '\nSTOPPED: %s\n' "$1" >&2; exit 1; }
 case "$ROOT" in *[[:space:]\"\$]*) fail "move this folder to a path without spaces, quotes or \$.";; esac
 xcode-select -p >/dev/null 2>&1 || fail "install Apple's command line tools first: xcode-select --install"
 command -v brew >/dev/null || fail "Homebrew is needed: https://brew.sh"
+# Take the same lock as ./pods, so no command starts while binaries are being
+# replaced, and two installs cannot run at once. macOS has no flock command, so
+# Python locks file 9 for us. The lock belongs to the open file, which this shell
+# keeps, so it lasts until the script ends. See "Lock" in ./pods.
+exec 9>>.pods.lock
+python3 -c '
+import fcntl, json, os, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+os.ftruncate(9, 0)
+os.write(9, json.dumps({"pid": int(sys.argv[1]), "command": "install.sh"}).encode())
+' $$ || fail "a pods command or another install is running. Try again when it has finished."
+
 # Do not replace binaries while the engine is running
 [ ! -e engine/owntone.pid ] || ! kill -0 "$(cat engine/owntone.pid)" 2>/dev/null || fail "podpipe is running. Run ./pods off first."
 
@@ -51,7 +66,8 @@ fetch() { # url sha256 file
 # --- 1. Libraries OwnTone needs, plus SwitchAudioSource for ./pods ----------
 say "1/4 Homebrew packages (first time can take several minutes)"
 brew install pkgconf gettext libunistring confuse libplist libevent libgcrypt \
-  json-c protobuf-c libsodium ffmpeg sqlite switchaudio-osx
+  json-c protobuf-c libsodium ffmpeg sqlite switchaudio-osx \
+  9>&- # Homebrew can leave helpers running; they must not keep our lock
 
 # Point the compiler at Homebrew and at our private prefix. sqlite and gettext
 # are "keg-only" in Homebrew, so their paths have to be given separately

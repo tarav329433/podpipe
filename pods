@@ -14,6 +14,10 @@
 For scripts: list and status take --json. The exit status is 0 only if the
 command worked on every chosen speaker. Executable files hooks/after-on and
 hooks/after-off run after those commands.
+
+Commands that change something take turns: a second one waits for the first, up
+to PODS_WAIT seconds (default 120), then exits with status 75. off does not wait
+for tone or on to finish; it interrupts them. status and log never wait.
 """
 # ============================================================================
 # NOTES FOR WHOEVER EDITS THIS (human or SIM). The docstring above is the help
@@ -32,6 +36,7 @@ hooks/after-off run after those commands.
 #   the two children outlive it. State between commands is kept in files.
 #
 # FILES (paths are relative to this folder; none of these are in git)
+#   .pods.lock              the lock; also names its holder. install.sh uses it
 #   settings.json           user state, written by pods, safe to hand-edit:
 #                             speakers  [{id, name, volume 0-100}]  chosen ones
 #                             listed    [{id, name}]  last "list", so that
@@ -53,18 +58,25 @@ hooks/after-off run after those commands.
 #   - Set a speaker's volume BEFORE selecting it (see select()).
 #   - A command named "x" is the function cmd_x(args); main() finds it by name.
 #     Add new commands to the docstring too.
-#   - Nothing here locks. Two pods commands run at the same moment can
-#     overwrite each other's settings.json or processes. Run one at a time.
+#   - Every command runs under the lock (see take_lock) unless it is in
+#     UNLOCKED, which is only for commands that change nothing at all.
+#   - Never delete .pods.lock while anything may be running: a new file is a
+#     new lock, and two commands could then both believe they hold it.
+#   - Run the tests after any change: python3 -m unittest discover tests
 #
 # WHAT EXITS
+#   SIGTERM is turned into KeyboardInterrupt, so "finally" blocks run.
 #   fail() raises SystemExit, so it works from any depth; cmd_tone relies on
 #   catching it.
 # ============================================================================
+import contextlib
+import fcntl
 import getpass
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -87,15 +99,22 @@ SETTINGS = os.path.join(ROOT, "settings.json")
 ENGINE_PID = os.path.join(ENGINE, "owntone.pid")
 CAPTURE_PID = os.path.join(ENGINE, "podtap.pid")
 PREVIOUS = os.path.join(ENGINE, "previous-output")
+LOCK = os.path.join(ROOT, ".pods.lock")
 
 # --- Fixed values ------------------------------------------------------------
 # Not OwnTone's usual 3689: the Music app can use that for Home Sharing.
-PORT = 3789
+# PODS_PORT is for the tests, so they cannot touch an engine that is in use.
+# Every command that should reach the same engine needs the same value.
+PORT = int(os.environ.get("PODS_PORT", "3789"))
 API = "http://127.0.0.1:%d/api/" % PORT
 # The same device under its display name (for SwitchAudioSource) and its Core
 # Audio UID (for podtap)
 BLACKHOLE = "BlackHole 2ch"
 BLACKHOLE_UID = "BlackHole2ch_UID"
+# Commands that change nothing, and so run without the lock
+UNLOCKED = {"status", "log"}
+# Exit status when the lock stayed busy (EX_TEMPFAIL: "try again later")
+BUSY = 75
 # Volume (0-100) for a speaker chosen for the first time. Deliberately low
 FIRST_VOLUME = 20
 
@@ -177,6 +196,101 @@ def api(method, path, body=None):
     return json.loads(text) if text else {}
 
 
+# --- Lock ------------------------------------------------------------------
+# One flock() on .pods.lock covers settings.json, the two processes, the
+# speakers and the Mac's sound output. The kernel drops it when the holder exits
+# for any reason, kill -9 included, so there is no stale lock to clean up.
+# What is written in the file is only for messages and for "off"; the flock
+# itself is what decides. The engine and podtap do not inherit it, because
+# Python closes its files in child processes.
+
+lock_file = None  # Open while this process holds the lock
+
+
+def lock_holder():
+    """{"pid", "command"} of whoever holds the lock, or {} if not known yet."""
+    try:
+        with open(LOCK) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}  # Just taken or just released
+
+
+def is_pods(pid):
+    """True if that process is a pods command, not something reusing its number."""
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                            stdout=subprocess.PIPE, universal_newlines=True)
+    return "pods" in result.stdout
+
+
+def take_lock(command):
+    """Wait for the lock and record who has it. Exits with BUSY after PODS_WAIT."""
+    global lock_file
+    try:
+        limit = float(os.environ.get("PODS_WAIT", "120"))
+    except ValueError:
+        fail("PODS_WAIT must be a number of seconds.")
+    deadline = time.monotonic() + limit
+    interrupted, told = set(), False
+    f = open(LOCK, "a+")  # "a+" creates it, but never empties someone else's
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            pass
+        holder = lock_holder()
+        name, pid = holder.get("command"), holder.get("pid")
+        # "off" is the stop button, so it must not sit behind a long chime. It
+        # never interrupts another "off" (already stopping) or install.sh
+        if (command == "off" and name not in (None, "off", "install.sh")
+                and pid not in interrupted and is_pods(pid)):
+            interrupted.add(pid)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+        if time.monotonic() >= deadline:
+            print("pods: busy: %s is still running. Nothing was changed."
+                  % (name or "another command"), file=sys.stderr)
+            sys.exit(BUSY)
+        if name and not told and command != "off":
+            print("pods: waiting for %s (process %s) to finish" % (name, pid), file=sys.stderr)
+            told = True
+        time.sleep(0.1)
+    f.truncate(0)
+    json.dump({"pid": os.getpid(), "command": command}, f)
+    f.flush()
+    lock_file = f
+
+
+def release_lock():
+    """Let the next command run. Change nothing after calling this."""
+    global lock_file
+    if lock_file:
+        lock_file.truncate(0)
+        lock_file.close()
+        lock_file = None
+
+
+@contextlib.contextmanager
+def signals_held():
+    """Put off Ctrl-C and SIGTERM until the block is done.
+
+    Blocking them with a signal mask would not do: children would inherit it.
+    """
+    pending, old = [], {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        old[sig] = signal.getsignal(sig)
+        if old[sig] != signal.SIG_IGN:
+            signal.signal(sig, lambda *_: pending.append(1))
+    try:
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+    if pending:
+        raise KeyboardInterrupt
+
+
 # --- Processes -------------------------------------------------------------
 
 def running(pidfile, name):
@@ -204,11 +318,14 @@ def spawn(command, pidfile, log):
     Output is appended to log. start_new_session keeps Ctrl-C and closing the
     Terminal window's process group from stopping it.
     """
-    with open(log, "a") as out:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                   start_new_session=True)
-    with open(pidfile, "w") as f:
-        f.write(str(process.pid))
+    # An interruption between these two steps would leave a process running that
+    # no later command knows about
+    with signals_held():
+        with open(log, "a") as out:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                       start_new_session=True)
+        with open(pidfile, "w") as f:
+            f.write(str(process.pid))
     return process
 
 
@@ -237,6 +354,11 @@ def start_engine():
     binary = os.path.join(USR, "sbin/owntone")
     if not os.path.exists(binary):
         fail("the engine is not built yet. Run ./install.sh first.")
+    # A second copy of this folder may have its own engine on the port. Its API
+    # would answer us, and we would be driving the wrong engine
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", PORT)) == 0:
+            fail("port %d is in use, probably by another copy of podpipe. Run ./pods off there first." % PORT)
     for folder in (LIBRARY, os.path.join(ENGINE, "cache")):
         os.makedirs(folder, exist_ok=True)
     if not os.path.exists(FIFO):
@@ -428,7 +550,12 @@ def restore_output():
 
 
 def hook(name):
-    """Run hooks/<name> if it is executable. Its exit status is ignored."""
+    """Run hooks/<name> if it is executable. Its exit status is ignored.
+
+    Releases the lock first, because a hook may itself run ./pods. So this must
+    be the last thing a command does, apart from choosing its exit status.
+    """
+    release_lock()
     path = os.path.join(ROOT, "hooks", name)
     if os.access(path, os.X_OK):
         subprocess.run([path], cwd=ROOT)
@@ -495,11 +622,13 @@ def cmd_tone(args):
     start_engine()
     outputs = chosen()
     rounds = [[o] for o in outputs] if args == ["--each"] else [outputs]
-    good = True
+    # A speaker that is missing or refuses is skipped, but still counts as a failure
+    good = len(outputs) == len(settings()["speakers"])
     try:
         for group in rounds:
             # With --each, one refusing speaker must not stop the others, so
             # catch the exit that select() raises
+            wanted = len(group)
             try:
                 group = select(group)
             except SystemExit:
@@ -508,7 +637,7 @@ def cmd_tone(args):
                     raise
                 continue
             feed("--tone")
-            good = report(group) and good
+            good = report(group) and len(group) == wanted and good
             time.sleep(4)
             stop(CAPTURE_PID, "bin/podtap")
             api("PUT", "player/stop")
@@ -626,7 +755,14 @@ def main():
     handler = globals().get("cmd_" + command)
     if not handler:
         sys.exit(__doc__.strip())
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
     try:
+        if command not in UNLOCKED:
+            take_lock(command)
         handler(sys.argv[2:])
     except KeyboardInterrupt:
         sys.exit("\nStopped.")

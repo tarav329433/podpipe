@@ -30,6 +30,7 @@ many faults are in the sender, and are best fixed there.
 | `versions.env` | pinned versions and checksums |
 | `patches/` | optional fixes applied to OwnTone when it is built |
 | `hooks/` | your own scripts, run after `on` and `off` |
+| `tests/` | automated tests; `.github/workflows/test.yml` runs them on GitHub |
 
 Each file starts with notes on how it works and what must not change.
 
@@ -59,29 +60,44 @@ Several people and models may be editing at once.
 - Don't reformat or reorder code you are not changing.
 - In the commit message, say what changed, why, what you tested, and what is
   left. The next reader may have only that.
-- Two copies of podpipe on one Mac would fight over the same port and speakers.
-  Only one should be running.
+- Commands take turns by themselves, using a lock in the podpipe folder, so
+  several people or models can run `./pods` at once. Exit status 75 means it was
+  still busy: try again later.
+- Two copies of podpipe on one Mac do not share that lock. The second refuses to
+  start while the first has its engine running.
 
 ## Test before you push
 
-| Check | Command | Needs |
-| --- | --- | --- |
-| Python parses | `python3 -c 'import ast; ast.parse(open("pods").read())'` | anything |
-| Shell parses | `bash -n install.sh` | anything |
-| C compiles | `cc -Wall -o /tmp/podtap src/podtap.c -lm` | Linux (tests `--tone` only) |
-| Full build | `./install.sh` | a Mac |
-| Sound | `./pods tone --each`, then `./pods on` | a Mac and speakers |
+    python3 -m unittest discover tests
 
-There is no automated test suite yet. Say which of these you ran. Don't run the
-sound checks on someone's speakers without their say-so.
+This takes about two minutes, makes no sound, touches no real speakers and is
+safe while podpipe is playing. It needs Python and, for `podtap`, a C compiler.
+
+GitHub runs the same tests on Linux and a Mac for every push and pull request,
+plus the real OwnTone with six simulated speakers. Look for the tick beside your
+commit.
+
+| Tests | What they cover |
+| --- | --- |
+| `tests/test_pods.py` | every command, faults, and commands run at the same time, with stand-ins from `tests/fakes/` |
+| `tests/test_podtap.py` | the real `podtap`: sound format, pace, and losing its reader |
+| `tests/test_real_engine.py` | the real OwnTone: all six in step, volume, a dead speaker. Skipped unless set up; see the top of the file |
+
+- A fix comes with a test that fails without it. Check that it does fail.
+- A new command needs a test for what happens when another one is running.
+- If OwnTone behaves differently from its stand-in, correct the stand-in.
+
+Only a person with a Mac and speakers can check the rest: `./install.sh`,
+`./pods tone --each`, then `./pods on`. Say in the commit message if you did.
+Don't run the sound checks on someone's speakers without their say-so.
 
 ### State as of 2026-12-28
 
-- Tested on Linux against six simulated AirPlay 1 speakers: listing, playing to
-  all six in step, volume, and losing a speaker.
 - On a Mac: the build succeeds and the chime runs without engine errors.
 - Not yet tested: capture from BlackHole (`./pods on`), and any confirmed
   report of what real HomePods played.
+- The simulated speakers use AirPlay 1. HomePods use AirPlay 2, so no automated
+  test can show that an Apple update broke something.
 
 ## Sign-off and license
 

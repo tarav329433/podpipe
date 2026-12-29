@@ -107,7 +107,10 @@ static void put(const void *data, size_t len)
         {
           // The reader has gone (SIGPIPE is ignored in main, so we get EPIPE).
           // A new reader must start on a frame boundary, so drop the rest of
-          // this block.
+          // this block. Closing also discards what the old reader left unread,
+          // so a new one is safe from here on. One that opens the pipe before
+          // we get here inherits the leftovers, and must have been reading
+          // whole frames, as OwnTone does.
           close(fifo_fd);
           fifo_fd = -1;
           return;

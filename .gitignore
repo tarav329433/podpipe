@@ -6,6 +6,9 @@
 /engine/
 __pycache__/
 
+# Lets one command run at a time. Made by pods and install.sh
+/.pods.lock
+
 # This Mac's speakers. Speaker names can be personal, so never commit these
 /settings.json
 /settings.json.new
