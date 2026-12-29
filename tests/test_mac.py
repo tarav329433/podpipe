@@ -1,0 +1,201 @@
+"""What only a Mac can show: BlackHole, the menu bar app, launchd and SSH.
+
+Skipped unless PODPIPE_MAC_TEST=1. DO NOT set that on a Mac someone is using: it
+plays sound into BlackHole, moves its volume, changes the sound output, and
+replaces a menu bar app that is running. It is for GitHub's machines, after
+install.sh has run; see .github/workflows/test.yml.
+
+The app is the real one, but the engine and speakers behind it are the stand-ins,
+since GitHub's machines have no speakers. If PODPIPE_SSH=1, "ssh localhost" must
+work without a password.
+"""
+import array
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import wave
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from test_pods import FAKES, REPO, SIX, Podpipe  # noqa: E402
+
+ENABLED = sys.platform == "darwin" and os.environ.get("PODPIPE_MAC_TEST") == "1"
+PODTAP = os.path.join(REPO, "engine/usr/bin/podtap")
+UID = "BlackHole2ch_UID"
+RATE = 44100
+SHOTS = os.environ.get("PODPIPE_SCREENSHOTS")
+
+
+@unittest.skipUnless(ENABLED, "changes this Mac's sound; see the top of the file")
+class BlackHole(unittest.TestCase):
+    """The real podtap with the real BlackHole."""
+
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.mkdtemp(prefix="podpipe-mac-")
+        cls.addClassCleanup(shutil.rmtree, folder)
+        before = subprocess.check_output(["SwitchAudioSource", "-c", "-t", "output"], universal_newlines=True).strip()
+        subprocess.check_call(["SwitchAudioSource", "-t", "output", "-s", "BlackHole 2ch"])
+        cls.addClassCleanup(subprocess.call, ["SwitchAudioSource", "-t", "output", "-s", before])
+
+        # 60 s of a 440 Hz tone at a quarter of full level
+        cls.level = 8192
+        path = os.path.join(folder, "tone.wav")
+        one_second = array.array("h")
+        for i in range(RATE):
+            one_second.extend([int(cls.level * math.sin(2 * math.pi * 440 * i / RATE))] * 2)
+        with wave.open(path, "wb") as f:
+            f.setnchannels(2)
+            f.setsampwidth(2)
+            f.setframerate(RATE)
+            f.writeframes(one_second.tobytes() * 60)
+        cls.volume(1)
+        cls.addClassCleanup(cls.volume, 1)
+        player = subprocess.Popen(["afplay", path])
+        cls.addClassCleanup(player.wait)
+        cls.addClassCleanup(player.kill)
+
+        pipe = os.path.join(folder, "pipe")
+        os.mkfifo(pipe)
+        cls.podtap = subprocess.Popen([PODTAP, "--device", UID, pipe], stdout=subprocess.PIPE,
+                                      universal_newlines=True)
+        cls.addClassCleanup(cls.podtap.wait)
+        cls.addClassCleanup(cls.podtap.kill)
+        cls.pipe = open(pipe, "rb")
+        cls.addClassCleanup(cls.pipe.close)
+
+    @staticmethod
+    def volume(value):
+        return subprocess.check_output([PODTAP, "--volume", UID, str(value)], universal_newlines=True)
+
+    def peak(self, seconds):
+        data = array.array("h", self.pipe.read(int(seconds * RATE) * 4))
+        return max(abs(s) for s in data)
+
+    def test_captured_level_does_not_depend_on_the_slider(self):
+        self.assertEqual(self.podtap.stdout.readline(), "1.0000 0\n")
+        self.peak(2)  # Let the player start
+        full = self.peak(0.5)
+        self.assertGreater(full, 1000, "silence: is the microphone allowed?")
+        results = {}
+        for value in (0.75, 0.5, 0.25, 0.9):
+            self.volume(value)
+            # Never a burst, not even while the slider is moving
+            self.assertLess(self.peak(1), full * 1.1, value)
+            results[value] = round(self.peak(0.5) / full, 3)
+            line = self.podtap.stdout.readline()
+            self.assertAlmostEqual(float(line.split()[0]), value, places=2)
+        print("\ncaptured level by slider position, relative to full:", results)
+        for value, level in results.items():
+            self.assertAlmostEqual(level, 1, delta=0.05, msg=value)
+
+
+@unittest.skipUnless(ENABLED, "replaces a running menu bar app; see the top of the file")
+class MenuBarApp(unittest.TestCase):
+    def setUp(self):
+        self.p = Podpipe(SIX)
+        self.addCleanup(self.p.remove)
+        shutil.copytree(os.path.join(REPO, "engine/Podpipe.app"), self.p.path("engine/Podpipe.app"), symlinks=True)
+        # launchd starts the app without our environment; "login" passes on PATH
+        # and PODS_ settings, which is all the stand-ins need
+        self.addCleanup(self.p.run, "login", "off")
+        self.ok("list")
+        self.ok("pick", "all")
+        self.ok("off")
+
+    def ok(self, *args, **env):
+        code, out, err = self.p.run(*args, **env)
+        log = self.p.read("engine/app.log") if os.path.exists(self.p.path("engine/app.log")) else ""
+        self.assertEqual(code, 0, "pods %s\n%s%s%s" % (" ".join(args), out, err, log))
+        return out
+
+    def status(self):
+        return json.loads(self.ok("status", "--json"))
+
+    def wait_for(self, check, what):
+        for _ in range(100):
+            if check():
+                return
+            time.sleep(0.2)
+        self.fail("timed out waiting for " + what)
+
+    def shot(self, name):
+        if SHOTS:
+            os.makedirs(SHOTS, exist_ok=True)
+            subprocess.call(["screencapture", "-x", os.path.join(SHOTS, name + ".png")])
+
+    def test_login_on_command_and_off(self):
+        self.assertIn("app:      running", self.ok("login", "on"))
+        self.assertEqual((self.status()["app"], self.status()["login"]), (True, "on"))
+        time.sleep(3)
+        self.shot("off")
+        # As over SSH, where only the app can do this
+        self.ok("on", SSH_CONNECTION="1.2.3.4 5 6.7.8.9 22")
+        capture = int(self.p.read("engine/podtap.pid"))
+        self.assertEqual(self.responsible_for(capture), self.p.path("engine/Podpipe.app/Contents/MacOS/Podpipe"))
+        time.sleep(4)
+        self.shot("on")
+        self.ok("login", "play")  # Must not restart the app or the sound
+        self.assertEqual(int(self.p.read("engine/podtap.pid")), capture)
+        self.assertEqual(self.status()["login"], "play")
+        self.ok("login", "off")
+        self.wait_for(lambda: not self.status()["app"], "the app to end")
+        self.assertTrue(self.status()["capture"])
+        self.ok("off")
+
+    def responsible_for(self, pid):
+        """The app whose permissions macOS applies to this process."""
+        out = subprocess.run(["sudo", "launchctl", "procinfo", str(pid)], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, universal_newlines=True).stdout
+        return next((line.split(" = ", 1)[1] for line in out.splitlines()
+                     if line.strip().startswith("responsible path")), out[-500:])
+
+    def test_sending_starts_with_the_app(self):
+        self.ok("login", "play")
+        self.wait_for(lambda: self.status()["capture"], "sound at login")
+
+    def test_crash_brings_the_app_back(self):
+        self.ok("login", "on")
+        subprocess.check_call(["pkill", "-9", "-f", self.p.path("engine/Podpipe.app")])
+        self.wait_for(lambda: self.status()["app"], "the app to come back")
+
+    def test_click_toggles(self):
+        self.ok("login", "on")
+        time.sleep(3)
+        click = ('tell application "System Events" to tell (first process whose bundle identifier is '
+                 '"io.github.tarav329433.podpipe") to click menu bar item 1 of menu bar %d')
+        result = subprocess.run(["osascript", "-e", click % 1], stderr=subprocess.PIPE, universal_newlines=True)
+        if result.returncode:
+            result = subprocess.run(["osascript", "-e", click % 2], stderr=subprocess.PIPE, universal_newlines=True)
+        if result.returncode:
+            self.skipTest("clicking is not allowed here: " + result.stderr)
+        self.wait_for(lambda: self.status()["capture"], "the click to turn it on")
+
+    @unittest.skipUnless(os.environ.get("PODPIPE_SSH") == "1", "needs ssh localhost")
+    def test_over_real_ssh(self):
+        settings = " ".join("%s='%s'" % (k, self.p.env[k]) for k in ("PODS_FAKE_DIR", "PODS_PORT", "HOME"))
+        ssh = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes", "localhost",
+               "%s PATH='%s':$PATH /usr/bin/python3 '%s' " % (settings, FAKES, self.p.pods)]
+
+        def remote(command):
+            result = subprocess.run(ssh[:-1] + [ssh[-1] + command], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, universal_newlines=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            return result.stdout
+
+        # Everything from SSH, the first start of the app included
+        self.assertIn("app:      running", remote("login on"))
+        self.assertIn("sending", remote("on"))
+        capture = int(self.p.read("engine/podtap.pid"))
+        self.assertEqual(self.responsible_for(capture), self.p.path("engine/Podpipe.app/Contents/MacOS/Podpipe"))
+        remote("off")
+        self.assertEqual(self.p.children(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,7 +9,7 @@ It copies the real engine's behaviours that have caught us out:
 If real OwnTone turns out to behave differently, correct it here too. The check
 on this file is tests/test_real_engine.py, which uses the real one.
 
-FAKE_DIR (environment) is a folder shared with the test:
+PODS_FAKE_DIR (environment; FAKE_DIR below) is a folder shared with the test:
   speakers.json  read at start: [{"id", "name", and optionally
                    "refuse": true     never becomes selected
                    "pairing": true    never becomes selected, wants pairing
@@ -28,7 +28,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-FAKE_DIR = os.environ["FAKE_DIR"]
+FAKE_DIR = os.environ["PODS_FAKE_DIR"]
 LOCK = threading.RLock()
 
 

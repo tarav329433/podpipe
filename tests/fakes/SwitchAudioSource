@@ -7,7 +7,7 @@ removes BlackHole; FAKE_DIR/no-switch makes every switch fail.
 import os
 import sys
 
-FAKE_DIR = os.environ["FAKE_DIR"]
+FAKE_DIR = os.environ["PODS_FAKE_DIR"]
 CURRENT = os.path.join(FAKE_DIR, "output")
 args = sys.argv[1:]
 if "-a" in args:

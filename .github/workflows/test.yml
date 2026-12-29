@@ -4,9 +4,11 @@
 #   quick    stand-ins for the engine and speakers, on Linux and on a Mac. On the
 #            Mac it also compiles podtap's capture half with Apple's frameworks.
 #   engine   the real OwnTone sending to six simulated AirPlay speakers (Linux)
+#   mac      install.sh from start to finish on a Mac, then recording from the real
+#            BlackHole, the menu bar app, starting at login, and SSH. Speakers are
+#            stand-ins.
 #
-# Not covered: install.sh from end to end, recording from BlackHole, and real
-# HomePods. Those need someone's Mac; see CONTRIBUTING.md.
+# Not covered: real HomePods. Those need someone's Mac; see CONTRIBUTING.md.
 name: test
 on:
   push:
@@ -53,3 +55,35 @@ jobs:
           sudo systemctl stop shairport-sync || true # The package may start its own speaker
           sudo systemctl start avahi-daemon
           PODPIPE_ENGINE=~/engine python3 -m unittest -v tests/test_real_engine.py
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install BlackHole
+        run: |
+          brew install blackhole-2ch
+          sudo killall coreaudiod # Loads the new sound device
+      - name: Let this machine connect to itself over SSH
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >>~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist || true
+          sleep 2
+          ssh -o StrictHostKeyChecking=no -o BatchMode=yes localhost true && echo "PODPIPE_SSH=1" >>"$GITHUB_ENV" || true
+      - run: ./install.sh
+      - run: ./install.sh | tail -4 # Again: must leave an unchanged app alone
+      - run: /usr/bin/python3 -m unittest -v tests/test_mac.py
+        env:
+          PODPIPE_MAC_TEST: 1
+          PODPIPE_SCREENSHOTS: ${{ runner.temp }}/screenshots
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots
+          path: |
+            ${{ runner.temp }}/screenshots
+            build/build.log
