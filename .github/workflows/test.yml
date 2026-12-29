@@ -74,6 +74,40 @@ jobs:
           sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist || true
           sleep 2
           ssh -o StrictHostKeyChecking=no -o BatchMode=yes localhost true && echo "PODPIPE_SSH=1" >>"$GITHUB_ENV" || true
+      - run: |
+          brew install switchaudio-osx
+          (echo 'set -e; ROOT=$PWD; USR=$ROOT/engine/usr; say() { echo "$*"; }; mkdir -p $USR/bin'; sed -n '/^# --- 4/,$p' install.sh) >/tmp/part.sh
+          bash /tmp/part.sh
+      - run: /usr/bin/python3 -m unittest -v tests/test_mac.py
+        env:
+          PODPIPE_MAC_TEST: 1
+          PODPIPE_SCREENSHOTS: ${{ runner.temp }}/screenshots
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots
+          path: |
+            ${{ runner.temp }}/screenshots
+            build/build.log
+
+  mac-full:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install BlackHole
+        run: |
+          brew install blackhole-2ch
+          sudo killall coreaudiod # Loads the new sound device
+      - name: Let this machine connect to itself over SSH
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >>~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist || true
+          sleep 2
+          ssh -o StrictHostKeyChecking=no -o BatchMode=yes localhost true && echo "PODPIPE_SSH=1" >>"$GITHUB_ENV" || true
       - run: ./install.sh
       - run: ./install.sh | tail -4 # Again: must leave an unchanged app alone
       - run: /usr/bin/python3 -m unittest -v tests/test_mac.py
@@ -83,7 +117,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: screenshots
+          name: screenshots-full
           path: |
             ${{ runner.temp }}/screenshots
             build/build.log
