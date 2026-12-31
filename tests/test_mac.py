@@ -43,7 +43,7 @@ class BlackHole(unittest.TestCase):
         subprocess.check_call(["SwitchAudioSource", "-t", "output", "-s", "BlackHole 2ch"])
         cls.addClassCleanup(subprocess.call, ["SwitchAudioSource", "-t", "output", "-s", before])
 
-        # 60 s of a 440 Hz tone at a quarter of full level
+        # 90 s of a 440 Hz tone at a quarter of full level
         cls.level = 8192
         path = os.path.join(folder, "tone.wav")
         one_second = array.array("h")
@@ -53,7 +53,7 @@ class BlackHole(unittest.TestCase):
             f.setnchannels(2)
             f.setsampwidth(2)
             f.setframerate(RATE)
-            f.writeframes(one_second.tobytes() * 60)
+            f.writeframes(one_second.tobytes() * 90)
         cls.volume(1)
         cls.addClassCleanup(cls.volume, 1)
         player = subprocess.Popen(["afplay", path])
@@ -97,12 +97,17 @@ class BlackHole(unittest.TestCase):
             self.assertAlmostEqual(level, 1, delta=0.05, msg=value)
 
 
-    def test_sound_is_still_there_after_a_slow_reader(self):
-        """A reader slower than real time is what clock drift comes to, only faster.
+    def largest_step(self, seconds):
+        """The biggest jump between neighbouring samples: a click, if much over 514,
+        which is the steepest this tone gets by itself."""
+        left = array.array("h", self.pipe.read(int(seconds * RATE) * 4))[0::2]
+        return max(abs(a - b) for a, b in zip(left, left[1:]))
 
-        Before late() in podtap.c, sound turned into silence for good after about
-        10 s of this. Seen for real after 7.5 hours of sending.
-        """
+    # The two below are how the capture went silent for good on 2026-12-30, only
+    # faster. See KEEPING UP in src/podtap.c. Their names keep them after the test
+    # above, which counts podtap's lines from the start.
+
+    def test_later_a_slow_reader(self):
         self.peak(2)
         began, taken = time.monotonic(), 0
         while time.monotonic() - began < 20:
@@ -110,6 +115,18 @@ class BlackHole(unittest.TestCase):
             taken += 0.1
             time.sleep(max(0, began + taken / 0.85 - time.monotonic()))
         self.assertGreater(self.peak(1), 1000)
+
+    def test_later_a_sudden_stall(self):
+        for seconds in (1, 3, 8):
+            time.sleep(seconds)
+            self.peak(1)  # What was in the pipe, and the jump to the present
+            began = time.monotonic()
+            self.assertGreater(self.peak(1), 1000, "silent after %d s" % seconds)
+            # In step with real time again, not racing through or behind a backlog
+            self.assertGreater(time.monotonic() - began, 0.5)
+            step = self.largest_step(1)
+            print("\nafter a stall of %d s: largest step %d" % (seconds, step))
+            self.assertLess(step, 1000)
 
 
 @unittest.skipUnless(ENABLED, "replaces a running menu bar app; see the top of the file")

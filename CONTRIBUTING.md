@@ -93,14 +93,36 @@ Only a person with a Mac and speakers can check the rest: `./install.sh`,
 `./pods tone --each`, then `./pods on`. Say in the commit message if you did.
 Don't run the sound checks on someone's speakers without their say-so.
 
+### Who relies on podpipe
+
+The evening announcement, in another repo of Tara's, reads to-dos aloud through
+podpipe. Before changing any of this, tell her what will change:
+
+1. `./pods status --json`, `pick`, `add`, `drop`, `vol N NAME`, `on` and `off`, with
+   speakers given by name. Exit status 0 means it worked on every speaker.
+2. In `status --json`: `engine`, `capture`, `speakers` (`name`, `volume`) and `sound`
+   (`state`, `silent_seconds`).
+3. In `settings.json`, which it only reads: `speakers` (`name`, `volume`), `buffer_ms`.
+4. `add` and `drop` leave the other speakers playing. `off` then `on` brings back the
+   same speakers.
+5. `on` and `off` go through the menu bar app when a background job calls them.
+6. While sending, the Mac's output is `BlackHole 2ch`.
+7. The capture program is called `podtap` and records with an AudioQueue. The
+   announcement searches macOS's log for that name and "frames of silence". That
+   text appears only if Core Audio falls behind, which it should no longer do, so
+   `sound` in the status is the better check.
+
+`OthersRelyOnThis` in `tests/test_pods.py` tests 2, 3 and 6 and part of 4.
+
 ### State as of 2026-12-28
 
 - On a Mac with HomePods: `./pods on` from Terminal plays on all of them.
 - On GitHub's Mac, with stand-in speakers: the menu bar app, login, SSH and the
   volume slider.
 - On a Mac with HomePods, the menu bar toggle has connected and started playing.
-- On 2026-12-30, after 7.5 hours of sending, the capture fell silent for good. The cause and the
-  fix are under FALLING BEHIND in `src/podtap.c`. Not yet tested: the fix over a whole day.
+- On 2026-12-30, after 7.5 hours of sending, the capture fell silent for good. The
+  cause and the cure are under KEEPING UP in `src/podtap.c`. The cure has not run
+  for a whole day with real speakers yet.
 - Not yet tested: the rest of those with real HomePods, and what happens when the Mac
   sleeps or changes network while sending.
 - The simulated speakers use AirPlay 1. HomePods use AirPlay 2, so no automated
