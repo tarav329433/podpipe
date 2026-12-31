@@ -4,6 +4,9 @@
 The real podtap is tested in tests/test_podtap.py. If FAKE_DIR/no-capture exists,
 it fails at once, as podtap does when macOS refuses the capture device.
 
+With --device it also keeps the state file. FAKE_DIR/quiet makes it report silence,
+and FAKE_DIR/stuck stops the reports, as when nothing flows.
+
 FAKE_DIR/slider holds BlackHole's "<slider 0..1> <muted>". Tests move the slider by
 replacing it. Without that file, the device has no volume control.
 """
@@ -40,13 +43,31 @@ if sys.argv[1] == "--volume":
 
 slider = ""
 with open(os.path.join(FAKE_DIR, "events.jsonl"), "a") as f:
-    f.write(json.dumps({"event": "capture", "args": sys.argv[1:-1], "pid": os.getpid()}) + "\n")
+    f.write(json.dumps({"event": "capture", "args": sys.argv[1:3] if sys.argv[1] == "--device" else sys.argv[1:-1], "pid": os.getpid()}) + "\n")
+start = int(time.time())
+written = sound = 0
+
+
+def report():
+    """The real podtap does this too: see note_state() in src/podtap.c."""
+    global written, sound
+    now = int(time.time())
+    if sys.argv[1] != "--device" or now == written or os.path.exists(os.path.join(FAKE_DIR, "stuck")):
+        return
+    if not os.path.exists(os.path.join(FAKE_DIR, "quiet")):
+        sound = now
+    written = now
+    with open(sys.argv[3], "w") as f:
+        f.write("%012d %012d %012d\n" % (now, sound, start))
+
+
 while True:
     try:
         with open(sys.argv[-1], "wb", buffering=0) as pipe:
             while True:
                 pipe.write(bytes(1764))  # 10 ms of 44.1 kHz stereo 16-bit
                 time.sleep(0.01)
+                report()
                 if "--device" in sys.argv and read_slider() != slider:
                     slider = read_slider()
                     sys.stdout.write(slider)

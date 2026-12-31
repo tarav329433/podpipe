@@ -69,6 +69,7 @@ for tone or on to finish; it interrupts them. status and log never wait.
 #   engine/owntone.conf     generated at every engine start; do not edit
 #   engine/library/mac      the named pipe
 #   engine/*.pid            process ids of the two children
+#   engine/podtap.state     sound or silence, once a second. See capture_sound()
 #   engine/previous-output  the Mac's sound output before "on", for "off"
 #   engine/previous-volume  the same for BlackHole's own volume slider
 #   engine/agent.sock       where the app's _agent listens
@@ -127,6 +128,7 @@ LIBRARY = os.path.join(ENGINE, "library")
 FIFO = os.path.join(LIBRARY, "mac")
 LOG = os.path.join(ENGINE, "owntone.log")
 CAPTURE_LOG = os.path.join(ENGINE, "podtap.log")
+CAPTURE_STATE = os.path.join(ENGINE, "podtap.state")
 SETTINGS = os.path.join(ROOT, "settings.json")
 ENGINE_PID = os.path.join(ENGINE, "owntone.pid")
 CAPTURE_PID = os.path.join(ENGINE, "podtap.pid")
@@ -639,9 +641,15 @@ def feed(*args):
     """
     stop(CAPTURE_PID, "bin/podtap")
     api("PUT", "player/stop")
-    open(CAPTURE_LOG, "w").close()
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(CAPTURE_STATE)
+    # Earlier runs stay in the log: a fault is often noticed after a restart
+    with contextlib.suppress(FileNotFoundError):
+        if os.path.getsize(CAPTURE_LOG) > 500000:
+            os.replace(CAPTURE_LOG, CAPTURE_LOG + ".old")
     # podtap's normal output goes to _follow, which ends when podtap does
     with open(CAPTURE_LOG, "a") as log:
+        before = log.tell()
         follower = subprocess.Popen([sys.executable, os.path.join(ROOT, "pods"), "_follow"],
                                     stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True)
     with follower.stdin as out:
@@ -649,6 +657,7 @@ def feed(*args):
     time.sleep(1)
     if process.poll() is not None:
         with open(CAPTURE_LOG) as f:
+            f.seek(before)
             print(f.read().strip())
         fail("audio capture did not start.")
 
@@ -948,6 +957,34 @@ def cmd_pick(args):
         print("  %-28s volume %d" % (p["name"], p["volume"]))
 
 
+def capture_sound():
+    """Is it sound or silence that goes to the speakers? None if not capturing, or
+    if it is the chime, which does not come from the Mac.
+
+    {"state", "silent_seconds"}, where state is
+      "sound"    there was sound in the last 3 s
+      "silence"  there was none. silent_seconds is for how long, or since the start
+      "stalled"  nothing is flowing at all, neither sound nor silence
+      "starting" too early to tell
+    Silence is not a fault in itself: nothing may be playing, or it is muted.
+    """
+    if not running(CAPTURE_PID, "bin/podtap"):
+        return None
+    now = time.time()
+    try:
+        with open(CAPTURE_STATE) as f:
+            written, sound, start = [int(n) for n in f.read().split()]
+    except FileNotFoundError:
+        return None  # podtap makes the file at once, but not for the chime
+    except ValueError:
+        age = now - os.path.getmtime(CAPTURE_PID)
+        return {"state": "starting" if age < 10 else "stalled", "silent_seconds": None}
+    if now - written > 5:
+        return {"state": "stalled", "silent_seconds": None}
+    silent = max(0, int(now - (sound or start)))
+    return {"state": "sound" if sound and silent <= 3 else "silence", "silent_seconds": silent}
+
+
 def sending():
     """True while "on" is in force (so not during a chime)."""
     return bool(running(CAPTURE_PID, "bin/podtap") and running(ENGINE_PID, "sbin/owntone")
@@ -1074,7 +1111,7 @@ def cmd_on(args, seconds=12):
                 f.write(str(before[0]))
         volumes = saved_volumes()
         slider(max(volumes[o["id"]] for o in outputs) / 100)
-    feed("--device", BLACKHOLE_UID)
+    feed("--device", BLACKHOLE_UID, CAPTURE_STATE)
     current = switcher("-c", "-t", "output")[1]
     if current != BLACKHOLE:
         with open(PREVIOUS, "w") as f:
@@ -1211,6 +1248,7 @@ def cmd_status(args):
     state = {
         "engine": engine,
         "capture": bool(running(CAPTURE_PID, "bin/podtap")),
+        "sound": capture_sound(),
         "player": player,
         "speakers": [{"id": o["id"], "name": o["name"], "volume": o["volume"]}
                      for o in found if o["selected"]],
@@ -1225,13 +1263,14 @@ def cmd_status(args):
         return
     print("engine:  %s" % ("running" if engine else "stopped"))
     print("capture: %s" % ("running" if state["capture"] else "stopped"))
+    sound = state["sound"]
+    if sound:
+        print("sound:   %s%s" % (sound["state"], " for %d s" % sound["silent_seconds"]
+                                 if sound["state"] == "silence" else ""))
     print("player:  %s" % state["player"])
     print("app:     %s" % ("running" if state["app"] else "not running"))
     for o in state["speakers"]:
         print("  %-28s volume %d" % (o["name"], o["volume"]))
-    if state["capture"]:
-        with open(CAPTURE_LOG) as f:
-            print(f.read().rstrip())
 
 
 def show_log(lines=40):
