@@ -496,6 +496,88 @@ class NetworkPermission(Case):
         self.assertEqual(len(self.p.events("blocked")), 2)
 
 
+class SoundOrSilence(Case):
+    """Everything can look healthy while only silence is sent, as on 2026-12-30."""
+
+    def setUp(self):
+        super().setUp()
+        self.choose("1")
+
+    def sound(self):
+        return json.loads(self.ok("status", "--json"))["sound"]
+
+    def test_sound_then_silence_then_sound(self):
+        self.assertIsNone(self.sound())
+        self.ok("on")
+        self.wait_for(lambda: self.sound()["state"] == "sound", "sound")
+        self.p.write("fake/quiet")
+        self.wait_for(lambda: self.sound()["state"] == "silence", "silence")
+        self.assertGreater(self.sound()["silent_seconds"], 3)
+        self.assertIn("sound:   silence for", self.ok("status"))
+        os.remove(self.p.path("fake/quiet"))
+        self.wait_for(lambda: self.sound() == {"state": "sound", "silent_seconds": 0}, "sound again")
+
+    def test_silence_from_the_start_is_counted_from_there(self):
+        self.p.write("fake/quiet")
+        self.ok("on")
+        self.wait_for(lambda: self.sound()["state"] == "silence" and self.sound()["silent_seconds"] >= 2, "silence")
+        self.assertLess(self.sound()["silent_seconds"], 60)
+
+    def test_nothing_flowing_is_not_called_silence(self):
+        self.ok("on")
+        self.p.write("fake/stuck")
+        self.wait_for(lambda: self.sound()["state"] == "stalled", "the stall to be noticed")
+
+    def test_chime_makes_no_claim(self):
+        tone = self.start_tone()
+        self.assertIsNone(self.sound())
+        tone.communicate(timeout=60)
+
+    def test_log_of_an_earlier_run_is_kept(self):
+        self.p.write("engine/podtap.log", "yesterday's fault\n")
+        self.ok("on")
+        self.assertIn("yesterday's fault", self.ok("log"))
+        self.p.write("fake/no-capture")
+        self.ok("off")
+        out = self.p.run("on")[1]
+        self.assertIn("told to fail", out)
+        self.assertNotIn("yesterday", out)  # It explains this failure, not that one
+
+
+class OthersRelyOnThis(Case):
+    """See "Who relies on podpipe" in CONTRIBUTING.md. If a test here has to
+    change, other people's programs have to change too: tell them first."""
+
+    def test_status_and_settings(self):
+        self.choose("1", "2")
+        self.ok("vol", "33", "Pod 2")
+        self.ok("on")
+        state = json.loads(self.ok("status", "--json"))
+        self.assertIs(state["engine"], True)
+        self.assertIs(state["capture"], True)
+        self.assertEqual({s["name"]: s["volume"] for s in state["speakers"]}, {"Pod 1": 20, "Pod 2": 33})
+        self.assertEqual(set(state["sound"]), {"state", "silent_seconds"})
+        self.assertEqual(self.p.read("fake/output"), "BlackHole 2ch")
+        self.ok("list")  # Writes every default into settings.json
+        self.assertEqual({s["name"]: s["volume"] for s in self.p.settings()["speakers"]}, {"Pod 1": 20, "Pod 2": 33})
+        self.assertIsInstance(self.p.settings()["buffer_ms"], int)
+
+    def test_off_then_on_brings_back_the_same_speakers(self):
+        self.choose("1", "2")
+        self.ok("vol", "33", "Pod 2")
+        self.ok("on")
+        before = json.loads(self.ok("status", "--json"))["speakers"]
+        self.ok("off")
+        self.ok("on")
+        self.assertEqual(json.loads(self.ok("status", "--json"))["speakers"], before)
+
+    def test_capture_program_keeps_its_name(self):
+        self.choose("1")
+        self.ok("on")
+        self.assertTrue(os.path.basename(self.p.path("engine/usr/bin/podtap")) == "podtap")
+        self.assertEqual(self.p.events("capture")[-1]["args"], ["--device", "BlackHole2ch_UID"])
+
+
 class ThroughTheApp(Case):
     """What the menu bar app does for other processes. Its _agent is run here
     without the app; tests/test_app.py runs the real app on a Mac."""

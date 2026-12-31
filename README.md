@@ -80,7 +80,13 @@ Someone must be logged in at the Mac's screen; it may be locked. Without the app
   how it ended, and what interrupted it
 - `app.log`: the menu bar app's permissions and errors
 - `owntone.log`: the speakers
-- `podtap.log`: capturing the Mac's sound; empty when all is well
+- `podtap.log`: capturing the Mac's sound; it gains a line only when something is
+  odd
+
+`./pods status` says whether sound or silence is going to the speakers. For scripts,
+`status --json` has `"sound": {"state": ..., "silent_seconds": ...}`. The state is
+`sound`, `silence` (perhaps nothing is playing), `stalled` (nothing is flowing: turn
+podpipe off and on) or `starting`.
 
 ## Scripting
 

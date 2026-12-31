@@ -22,6 +22,7 @@ import unittest
 import wave
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from test_podtap import compile_podtap  # noqa: E402
 from test_pods import FAKES, REPO, SIX, Podpipe  # noqa: E402
 
 ENABLED = sys.platform == "darwin" and os.environ.get("PODPIPE_MAC_TEST") == "1"
@@ -33,7 +34,8 @@ SHOTS = os.environ.get("PODPIPE_SCREENSHOTS")
 
 @unittest.skipUnless(ENABLED, "changes this Mac's sound; see the top of the file")
 class BlackHole(unittest.TestCase):
-    """The real podtap with the real BlackHole."""
+    """podtap with the real BlackHole. It is built from the same source as the
+    installed one, plus a note of which clicks this Mac makes itself."""
 
     @classmethod
     def setUpClass(cls):
@@ -43,7 +45,7 @@ class BlackHole(unittest.TestCase):
         subprocess.check_call(["SwitchAudioSource", "-t", "output", "-s", "BlackHole 2ch"])
         cls.addClassCleanup(subprocess.call, ["SwitchAudioSource", "-t", "output", "-s", before])
 
-        # 60 s of a 440 Hz tone at a quarter of full level
+        # 240 s of a 440 Hz tone at a quarter of full level
         cls.level = 8192
         path = os.path.join(folder, "tone.wav")
         one_second = array.array("h")
@@ -53,7 +55,7 @@ class BlackHole(unittest.TestCase):
             f.setnchannels(2)
             f.setsampwidth(2)
             f.setframerate(RATE)
-            f.writeframes(one_second.tobytes() * 60)
+            f.writeframes(one_second.tobytes() * 240)
         cls.volume(1)
         cls.addClassCleanup(cls.volume, 1)
         player = subprocess.Popen(["afplay", path])
@@ -62,8 +64,13 @@ class BlackHole(unittest.TestCase):
 
         pipe = os.path.join(folder, "pipe")
         os.mkfifo(pipe)
-        cls.podtap = subprocess.Popen([PODTAP, "--device", UID, pipe], stdout=subprocess.PIPE,
-                                      universal_newlines=True)
+        watched = os.path.join(folder, "podtap")
+        compile_podtap(watched, "tests/podtap_watched.c")
+        cls.log = os.path.join(folder, "log")
+        log = open(cls.log, "w")
+        cls.addClassCleanup(log.close)
+        cls.podtap = subprocess.Popen([watched, "--device", UID, pipe], stdout=subprocess.PIPE,
+                                      stderr=log, universal_newlines=True)
         cls.addClassCleanup(cls.podtap.wait)
         cls.addClassCleanup(cls.podtap.kill)
         cls.pipe = open(pipe, "rb")
@@ -97,12 +104,40 @@ class BlackHole(unittest.TestCase):
             self.assertAlmostEqual(level, 1, delta=0.05, msg=value)
 
 
-    def test_sound_is_still_there_after_a_slow_reader(self):
-        """A reader slower than real time is what clock drift comes to, only faster.
+    def clicks(self, seconds):
+        """Jumps between neighbouring samples larger than 540, as (before, after).
+        This tone's own steepest is 514."""
+        found, last = [], None
+        for _ in range(seconds):
+            left = array.array("h", self.pipe.read(RATE * 4))[0::2]
+            if last is not None:
+                left.insert(0, last)
+            found += [(a, b) for a, b in zip(left, left[1:]) if abs(a - b) > 540]
+            last = left[-1]
+        return found
 
-        Before late() in podtap.c, sound turned into silence for good after about
-        10 s of this. Seen for real after 7.5 hours of sending.
-        """
+    def check_no_clicks_of_ours(self, seconds, what):
+        """Every click must have been there when Core Audio handed the sound over.
+        See tests/podtap_watched.c. The slider must be at the top."""
+        found = self.clicks(seconds)
+        with open(self.log) as f:
+            raw = {tuple(int(n) for n in line.split()[1:]) for line in f if line.startswith("RAW ")}
+        # Rounding can differ by 1 on each side
+        ours = [(a, b) for a, b in found
+                if not any((a + x, b + y) in raw for x in (-1, 0, 1) for y in (-1, 0, 1))]
+        print("\n%s: %d clicks from this Mac, %d of ours" % (what, len(found) - len(ours), len(ours)))
+        self.assertEqual(ours, [], what)
+
+    def test_later_a_steady_minute_without_clicks(self):
+        self.volume(1)
+        self.peak(2)
+        self.check_no_clicks_of_ours(60, "a steady minute")
+
+    # The two after this are how the capture went silent for good on 2026-12-30, only
+    # faster. See KEEPING UP in src/podtap.c. Their names keep all three after the test
+    # above, which counts podtap's lines from the start.
+
+    def test_later_a_slow_reader(self):
         self.peak(2)
         began, taken = time.monotonic(), 0
         while time.monotonic() - began < 20:
@@ -110,6 +145,16 @@ class BlackHole(unittest.TestCase):
             taken += 0.1
             time.sleep(max(0, began + taken / 0.85 - time.monotonic()))
         self.assertGreater(self.peak(1), 1000)
+
+    def test_later_a_sudden_stall(self):
+        for seconds in (1, 3, 8):
+            time.sleep(seconds)
+            self.peak(1)  # What was in the pipe, and the jump to the present
+            began = time.monotonic()
+            self.assertGreater(self.peak(1), 1000, "silent after %d s" % seconds)
+            # In step with real time again, not racing through or behind a backlog
+            self.assertGreater(time.monotonic() - began, 0.5)
+            self.check_no_clicks_of_ours(4, "after a stall of %d s" % seconds)
 
 
 @unittest.skipUnless(ENABLED, "replaces a running menu bar app; see the top of the file")

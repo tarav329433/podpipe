@@ -1,7 +1,8 @@
 /*
  * podtap - feed OwnTone's named pipe with raw audio.
  *
- *   podtap --device <UID> <fifo>   capture a Core Audio input device (macOS only)
+ *   podtap --device <UID> [<state>] <fifo>
+ *                                  capture a Core Audio input device (macOS only)
  *   podtap --tone <fifo>           play a quiet repeating chime, in real time
  *   podtap --volume <UID>          print the device's volume slider (macOS only)
  *   podtap --volume <UID> <0..1>   set the slider, and unmute
@@ -26,20 +27,34 @@
  *   - Messages go to stderr. ./pods saves them in engine/podtap.log, shows them
  *     if podtap dies within 1 s of starting, and includes them in ./pods log.
  *     An empty log means nothing went wrong.
+ *   - <state> is a file, rewritten once a second as sound goes into the pipe:
+ *     "<now> <last time it was not silent, or 0> <start>", in Unix seconds.
+ *     capture_sound() in ./pods reads it. If <now> is old, nothing is flowing.
+ *   - Outside this repo, a program searches macOS's log for this process's name
+ *     and "frames of silence". See "Who relies on podpipe" in CONTRIBUTING.md.
  *
- * BACK-PRESSURE
+ * KEEPING UP (read this before changing anything about timing)
  *
- *   Everything reaches the pipe through put(), which blocks. OwnTone therefore
- *   sets the pace. If it pauses, the capture stalls and Core Audio discards
- *   input. If it closes the pipe, put() waits for it to be opened again.
+ *   OwnTone sets the pace: writing to the pipe waits until it has taken what is
+ *   already there. Core Audio must never be made to wait. It keeps only about the
+ *   last second of sound. A capture that falls further behind gets silence from
+ *   then on, with no error, and does not recover by itself. On 2026-12-30 that
+ *   made every speaker silent after 7.5 hours.
  *
- * FALLING BEHIND
+ *   So two threads, with a backlog between them:
  *
- *   BlackHole and OwnTone each keep time with their own clock. Measured on one
- *   Mac, OwnTone took about 0.01% less than BlackHole gave: 0.35 s every hour.
- *   The difference collects here, and Core Audio keeps only the last second or so.
- *   A capture that falls behind that gets silence from then on, with no error, and
- *   never catches up by itself. So late() skips the backlog while it is still small.
+ *     Core Audio's thread: on_input() -> backlog_add()          never waits
+ *     our writer thread:   next_block() -> put() -> the pipe    waits for OwnTone
+ *
+ *   The backlog would grow, because BlackHole and OwnTone each keep time with
+ *   their own clock. Measured on one Mac: OwnTone took 0.01% less than BlackHole
+ *   gave, 0.35 s an hour. next_block() keeps it short in two ways:
+ *
+ *     slow drift     fit 1025 frames into 1024, now and then. Nobody can hear it
+ *     sudden stall   more than 0.5 s waiting: skip to the present, and log it
+ *
+ *   If OwnTone closes the pipe, put() waits for it to be opened again, and what
+ *   is recorded meanwhile is thrown away.
  *
  * THE VOLUME SLIDER
  *
@@ -58,7 +73,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,9 +92,11 @@
 
 // Set once in main(), before any thread exists
 static const char *fifo_path;
-// -1 means "not open". In capture mode only the audio queue's callback thread
-// touches it; in tone mode only the main thread does. So there is no lock.
+// -1 means "not open". In capture mode only the writer thread touches it; in tone
+// mode only the main thread does. So there is no lock.
 static int fifo_fd = -1;
+// The state file, or -1. Opened in main, then used by the writer thread only
+static int state_fd = -1;
 
 // Exit with a message built from errno. For failed system calls only
 static void die(const char *what)
@@ -147,8 +166,8 @@ static void put(const void *data, size_t len)
 // Never returns.
 static void run_tone(void)
 {
-  enum { BLOCK = 441 }; // 10 ms
-  int16_t buf[BLOCK * CHANNELS];
+  enum { STEP = 441 }; // 10 ms
+  int16_t buf[STEP * CHANNELS];
   struct timespec next;
   uint64_t frame = 0;
 
@@ -158,7 +177,7 @@ static void run_tone(void)
   clock_gettime(CLOCK_MONOTONIC, &next);
   for (;;)
     {
-      for (int i = 0; i < BLOCK; i++, frame++)
+      for (int i = 0; i < STEP; i++, frame++)
         {
           double t = (double)(frame % (2 * RATE)) / RATE; // Repeats every 2 s
           double s = 0;
@@ -193,6 +212,260 @@ static void run_tone(void)
     }
 }
 
+// --- Backlog ----------------------------------------------------------------
+// Sound that has been recorded and not yet sent. See KEEPING UP at the top.
+// Nothing here needs a Mac: tests/test_backlog.c runs hours of it in seconds.
+//
+// All sizes are in frames.
+#if defined(__APPLE__) || defined(TEST_BACKLOG)
+
+#define BLOCK 1024                  // Sent at a time: 23 ms
+#define BACKLOG_SIZE (2 * RATE)     // When full, the oldest sound is lost
+#define SLACK (RATE * 15 / 100)     // More than this waiting is too much...
+#define PATIENCE (2 * RATE / BLOCK) // ...if it lasts this many blocks (2 s)
+#define LATE (RATE / 2)             // More than this waiting: skip...
+#define RECENT (RATE / 10)          // ...until this much is left
+
+// One line for the log, with the time. For things that happen while running
+static void say(const char *format, ...)
+{
+  char when[32], text[256];
+  time_t now = time(NULL);
+  struct tm local;
+  va_list args;
+
+  strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", localtime_r(&now, &local));
+  va_start(args, format);
+  vsnprintf(text, sizeof(text), format, args);
+  va_end(args);
+  fprintf(stderr, "%s podtap: %s\n", when, text);
+}
+
+static pthread_mutex_t backlog_lock = PTHREAD_MUTEX_INITIALIZER; // For all below
+static pthread_cond_t backlog_grew = PTHREAD_COND_INITIALIZER;
+static int16_t backlog[BACKLOG_SIZE * CHANNELS]; // A ring
+static int backlog_start;  // Index of the oldest frame
+static int backlog_count;  // Frames waiting
+static long backlog_lost;  // Frames thrown away and not logged yet
+
+// Forget the oldest frames. Call with the lock held, and not for more than wait
+static void backlog_drop(int frames)
+{
+  backlog_start = (backlog_start + frames) % BACKLOG_SIZE;
+  backlog_count -= frames;
+}
+
+// Take the oldest frames out. Call with the lock held, and not for more than wait
+static void backlog_take(int16_t *out, int frames)
+{
+  int first = BACKLOG_SIZE - backlog_start; // Before the ring wraps around
+
+  if (first > frames)
+    first = frames;
+  memcpy(out, backlog + backlog_start * CHANNELS, (size_t)first * FRAME_BYTES);
+  memcpy(out + first * CHANNELS, backlog, (size_t)(frames - first) * FRAME_BYTES);
+  backlog_drop(frames);
+}
+
+// Add newly recorded sound, at most BACKLOG_SIZE frames. Never waits for more
+// than a copy, so it is safe on Core Audio's thread
+static void backlog_add(const int16_t *in, int frames)
+{
+  pthread_mutex_lock(&backlog_lock);
+  int excess = backlog_count + frames - BACKLOG_SIZE;
+  if (excess > 0)
+    {
+      backlog_drop(excess);
+      backlog_lost += excess;
+    }
+  int end = (backlog_start + backlog_count) % BACKLOG_SIZE;
+  int first = BACKLOG_SIZE - end;
+  if (first > frames)
+    first = frames;
+  memcpy(backlog + end * CHANNELS, in, (size_t)first * FRAME_BYTES);
+  memcpy(backlog, in + first * CHANNELS, (size_t)(frames - first) * FRAME_BYTES);
+  backlog_count += frames;
+  pthread_cond_signal(&backlog_grew);
+  pthread_mutex_unlock(&backlog_lock);
+}
+
+// Get the next BLOCK frames to send, and keep the backlog short. Returns 0 if not
+// enough has been recorded yet. Call with the lock held.
+static int next_block(int16_t *out)
+{
+  static int16_t in[(BLOCK + 1) * CHANNELS];
+  static int16_t last[CHANNELS]; // The last frame sent
+  static int slack; // Blocks in a row that found too much waiting
+  int waiting = backlog_count;
+
+  if (waiting < BLOCK + 1)
+    return 0;
+  slack = waiting > SLACK ? slack + 1 : 0;
+
+  if (waiting > LATE)
+    {
+      int skip = waiting - RECENT;
+      backlog_drop(skip);
+      backlog_lost += skip;
+      backlog_take(in, BLOCK);
+      // Fade in from the last frame sent, or the jump would be a click. The sound
+      // that followed it may be gone already, so it cannot be used for this
+      for (int i = 0; i < BLOCK * CHANNELS; i++)
+        {
+          int part = i / CHANNELS; // 0 at the start of the block, BLOCK at the end
+          out[i] = (int16_t)((last[i % CHANNELS] * (BLOCK - part) + in[i] * part) / BLOCK);
+        }
+      slack = 0;
+    }
+  else if (slack > PATIENCE)
+    {
+      // Read 1025 frames slightly too fast: start on the first and end one frame
+      // further on than usual, sliding evenly between neighbours. It uses up to
+      // 43 frames a second, ten times the drift measured
+      backlog_take(in, BLOCK + 1);
+      for (int i = 0; i < BLOCK * CHANNELS; i++)
+        {
+          int part = i / CHANNELS;
+          out[i] = (int16_t)((in[i] * (BLOCK - part) + in[i + CHANNELS] * part) / BLOCK);
+        }
+    }
+  else
+    backlog_take(out, BLOCK);
+  memcpy(last, out + (BLOCK - 1) * CHANNELS, sizeof(last));
+  return 1;
+}
+
+// Say how much was skipped, at most once a minute, in case it goes on and on
+static void log_skips(void)
+{
+  static time_t last;
+  time_t now = time(NULL);
+
+  pthread_mutex_lock(&backlog_lock);
+  long lost = backlog_lost;
+  if (lost && now - last >= 60)
+    backlog_lost = 0;
+  else
+    lost = 0;
+  pthread_mutex_unlock(&backlog_lock);
+  if (lost)
+    {
+      last = now;
+      say("OwnTone stopped taking sound for a while; skipped %.1f s to catch up.", (double)lost / RATE);
+    }
+}
+
+// Once a second, note whether what goes to the speakers is sound or silence. It is
+// called after the pipe has taken the block, so it stops when the flow stops
+static void note_state(const int16_t *block)
+{
+  static time_t start, written, sound;
+  time_t now = time(NULL);
+  char text[64];
+
+  if (start == 0)
+    start = now;
+  // 16 of 32768 is 66 dB below full level: dither and rounding, not sound
+  for (int i = 0; i < BLOCK * CHANNELS && sound != now; i++)
+    if (abs(block[i]) > 16)
+      sound = now;
+  if (state_fd < 0 || now == written)
+    return;
+  written = now;
+  // Always the same length, so a reader never finds the end of an older line
+  int n = snprintf(text, sizeof(text), "%012lld %012lld %012lld\n", (long long)now, (long long)sound, (long long)start);
+  if (pwrite(state_fd, text, (size_t)n, 0) < 0)
+    state_fd = -1; // Not worth stopping the sound for
+}
+
+// The writer thread. Never returns
+static void *run_writer(void *unused)
+{
+  static int16_t out[BLOCK * CHANNELS];
+
+  (void)unused;
+  for (;;)
+    {
+      pthread_mutex_lock(&backlog_lock);
+      while (!next_block(out))
+        pthread_cond_wait(&backlog_grew, &backlog_lock);
+      pthread_mutex_unlock(&backlog_lock);
+      put(out, sizeof(out));
+      note_state(out);
+      log_skips();
+    }
+  return NULL;
+}
+
+// --- Undoing the volume slider -----------------------------------------------
+// See THE VOLUME SLIDER at the top. Also tested by tests/test_backlog.c.
+
+// About 23 ms per buffer and 0.37 s in total. on_input() returns at once, so this
+// is only for moments when the Mac is too busy to run it
+#define NUM_BUFFERS 16
+#define BUFFER_FRAMES 1024
+#define HOLD 6 // Buffers held back, 140 ms. See undo_slider()
+
+// Take a newly recorded buffer, and give back in out the one recorded HOLD buffers
+// ago, at its original level. Returns how many frames that is, 0 while there is
+// none yet. Buffers are not all full: when Core Audio converts from 48 to 44.1 kHz
+// it hands over a shorter one every 12 s or so. Losing it would be a click.
+// frames: in this buffer, at most BUFFER_FRAMES.
+// gain: what the device multiplies sound by at present, as far as we have heard.
+//
+// We cannot tell exactly which buffer the slider moved in. The news may come after
+// the sound it applies to, and sound may have waited before it got here. Undoing a
+// lower setting than was used would make a loud burst: up to 1500 times too loud.
+// So use the highest setting from well before this buffer to HOLD after it. The
+// worst that can happen is half a second slightly too quiet.
+static int undo_slider(const float *in, int frames, float gain, int16_t *out)
+{
+  enum { HISTORY = HOLD + NUM_BUFFERS + 4 };
+  static float held[HOLD][BUFFER_FRAMES * CHANNELS], seen[HISTORY];
+  static int held_frames[HOLD]; // All 0 at first
+  static unsigned count;
+  static int doubtful, no_undo;
+  int oldest = (int)(count % HOLD);
+  float *slot = held[oldest];
+  float highest = 0, lowest = 1, peak = 0;
+  int ready = held_frames[oldest];
+
+  seen[count++ % HISTORY] = gain;
+  for (int i = 0; i < HISTORY; i++)
+    {
+      highest = fmaxf(highest, seen[i]);
+      lowest = fminf(lowest, seen[i]);
+    }
+  for (int i = 0; i < ready * CHANNELS; i++)
+    peak = fmaxf(peak, fabsf(slot[i]));
+
+  // At 0 the device gives silence, so there is nothing to undo
+  float undo = highest > 0 && !no_undo ? 1 / highest : 1;
+  if (peak * undo > 2)
+    {
+      // Full scale is 1, so the device did not lower this sound as we believed.
+      // Never blast. If it goes on for a second with the slider at rest, it does
+      // not lower sound at all: another BlackHole version, perhaps
+      undo = 1;
+      doubtful = highest == lowest ? doubtful + 1 : 0;
+      if (doubtful > RATE / BUFFER_FRAMES)
+        {
+          say("the volume slider does not change the captured sound; leaving it as it is.");
+          no_undo = 1;
+        }
+    }
+  else if (highest != lowest)
+    doubtful = 0;
+
+  for (int i = 0; i < ready * CHANNELS; i++)
+    out[i] = (int16_t)lrintf(fminf(fmaxf(slot[i] * undo * 32768, -32768), 32767));
+  memcpy(slot, in, (size_t)frames * CHANNELS * sizeof(float));
+  held_frames[oldest] = frames;
+  return ready;
+}
+
+#endif
+
 // --- Capture (macOS only) ---------------------------------------------------
 // An AudioQueue records from the chosen device and hands filled buffers to
 // on_input(). Core Audio converts the device's own format to the one asked for.
@@ -200,19 +473,7 @@ static void run_tone(void)
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
-#include <mach/mach_time.h>
 #include <stdatomic.h>
-
-// About 23 ms per buffer and 0.37 s in total: room to ride out a short stall
-// in the pipe without losing input
-#define NUM_BUFFERS 16
-#define BUFFER_FRAMES 1024
-
-// See FALLING BEHIND. Start skipping when a buffer was recorded this many seconds
-// ago, and stop when one is recent again. LATE must stay well under 1 s, which is
-// about when Core Audio has thrown the sound away
-#define LATE 0.5
-#define RECENT 0.1
 
 // Exit on any Core Audio error. "what" names the step for the log
 static void check(OSStatus err, const char *what)
@@ -303,45 +564,9 @@ static int volume_command(const char *uid, const char *value)
   return 1;
 }
 
-// How much to multiply captured sound by to undo the slider.
-//
-// The slider may have moved after this sound passed through the device. Undoing
-// a lower setting than the one that was used would make a loud burst, so use the
-// highest setting seen in longer than sound can wait in our buffers. The worst
-// that can happen is half a second slightly too quiet.
-static float undo_gain(void)
-{
-  enum { HISTORY = NUM_BUFFERS + 4 }; // One entry per buffer
-  static float seen[HISTORY];
-  static unsigned next;
-  float highest = 0;
-
-  seen[next++ % HISTORY] = atomic_load(&device_gain);
-  for (int i = 0; i < HISTORY; i++)
-    highest = fmaxf(highest, seen[i]);
-  return highest > 0 ? 1 / highest : 1;
-}
-
-// True if this buffer should be thrown away to catch up. ts: when it was recorded.
-// Skipped buffers do not go through the slow pipe, so catching up takes a moment
-// and costs about half a second of sound.
-static int late(const AudioTimeStamp *ts)
-{
-  static int skipping;
-  static mach_timebase_info_data_t base;
-  uint64_t now = mach_absolute_time();
-
-  if (!(ts->mFlags & kAudioTimeStampHostTimeValid) || ts->mHostTime > now)
-    return 0;
-  if (base.denom == 0)
-    mach_timebase_info(&base);
-  double age = (double)(now - ts->mHostTime) * base.numer / base.denom / 1e9;
-  skipping = age > (skipping ? RECENT : LATE);
-  return skipping;
-}
-
-// Called by Core Audio on its own thread each time a buffer is full. It sends
-// the audio on and gives the buffer back to the queue. The signature is fixed
+// Called by Core Audio on its own thread each time a buffer is full. It adds the
+// sound to the backlog and gives the buffer back to the queue. It must not wait
+// for anything: see KEEPING UP. The signature is fixed
 // by AudioQueueNewInput, hence the unused parameters.
 static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
                      const AudioTimeStamp *ts, UInt32 npackets,
@@ -351,40 +576,25 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
   // with no error, which looks exactly like a working capture
   static UInt64 frames;
   static int warned, heard; // heard: any non-zero sample seen so far
-  static int no_undo;
   static int16_t out[BUFFER_FRAMES * CHANNELS];
   const float *s = buf->mAudioData;
   UInt32 count = buf->mAudioDataByteSize / sizeof(float);
-  float undo = undo_gain(), peak = 0;
 
-  (void)user; (void)npackets; (void)desc;
+  (void)user; (void)ts; (void)npackets; (void)desc;
 
   for (UInt32 i = 0; i < count && !heard; i++)
     heard = s[i] != 0;
   frames += count / CHANNELS;
   if (!heard && !warned && frames > 10 * RATE)
     {
-      fprintf(stderr, "podtap: only silence for 10 s. Either nothing is playing, or macOS is "
-                      "withholding audio: check Privacy & Security > Microphone.\n");
+      say("only silence for 10 s. Either nothing is playing, or macOS is "
+          "withholding audio: check Privacy & Security > Microphone.");
       warned = 1;
     }
 
-  for (UInt32 i = 0; i < count; i++)
-    peak = fmaxf(peak, fabsf(s[i]));
-  // Full scale is 1. Far beyond it means the device did not lower the sound, so
-  // there was nothing to undo: another BlackHole version, perhaps. Never blast
-  if (!no_undo && peak * undo > 2)
-    {
-      fprintf(stderr, "podtap: the volume slider does not change the captured sound; leaving it as it is.\n");
-      no_undo = 1;
-    }
-  if (no_undo)
-    undo = 1;
-  for (UInt32 i = 0; i < count; i++)
-    out[i] = (int16_t)lrintf(fminf(fmaxf(s[i] * undo * 32768, -32768), 32767));
-
-  if (!late(ts))
-    put(out, count * sizeof(int16_t));
+  int ready = undo_slider(s, (int)(count / CHANNELS), atomic_load(&device_gain), out);
+  if (ready)
+    backlog_add(out, ready);
   AudioQueueEnqueueBuffer(queue, buf, 0, NULL);
 }
 
@@ -424,6 +634,10 @@ static void run_device(const char *uid)
         check(AudioObjectAddPropertyListener(device, &mute, on_volume, NULL), "watching mute");
     }
 
+  pthread_t writer;
+  if ((errno = pthread_create(&writer, NULL, run_writer, NULL)) != 0)
+    die("starting the writer thread");
+
   // NULL run loop: callbacks arrive on the queue's own thread
   check(AudioQueueNewInput(&fmt, on_input, NULL, NULL, NULL, 0, &queue), "AudioQueueNewInput");
   check(AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &cfuid, sizeof(cfuid)),
@@ -435,7 +649,7 @@ static void run_device(const char *uid)
       check(AudioQueueEnqueueBuffer(queue, buf, 0, NULL), "AudioQueueEnqueueBuffer");
     }
   check(AudioQueueStart(queue, NULL), "AudioQueueStart");
-  // All the work happens in on_input(); just stay alive until killed
+  // All the work happens in the two threads; just stay alive until killed
   for (;;)
     pause();
 }
@@ -470,12 +684,14 @@ int main(int argc, char **argv)
       fifo_path = argv[2];
       run_tone();
     }
-  if (argc == 4 && strcmp(argv[1], "--device") == 0)
+  if ((argc == 4 || argc == 5) && strcmp(argv[1], "--device") == 0)
     {
-      fifo_path = argv[3];
+      fifo_path = argv[argc - 1];
+      if (argc == 5 && (state_fd = open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0600)) < 0)
+        die(argv[3]);
       run_device(argv[2]);
     }
-  fprintf(stderr, "usage: podtap --device <UID> <fifo> | podtap --tone <fifo> | "
+  fprintf(stderr, "usage: podtap --device <UID> [<state>] <fifo> | podtap --tone <fifo> | "
                   "podtap --volume <UID> [0..1]\n");
   return 2;
 }

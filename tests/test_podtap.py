@@ -17,12 +17,12 @@ REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 RATE = 44100
 
 
-def compile_podtap(target):
-    command = ["cc", "-O2", "-Wall", "-Werror", "-o", target, os.path.join(REPO, "src/podtap.c")]
+def compile_podtap(target, source="src/podtap.c"):
+    command = ["cc", "-O2", "-Wall", "-Werror", "-o", target, os.path.join(REPO, source)]
     if sys.platform == "darwin":
         command += ["-framework", "AudioToolbox", "-framework", "CoreAudio", "-framework", "CoreFoundation"]
     else:
-        command += ["-lm"]
+        command += ["-lm", "-lpthread"]
     subprocess.run(command, check=True)
 
 
@@ -88,6 +88,45 @@ class Podtap(unittest.TestCase):
         self.assertIn(b"not a named pipe", result.stderr)
         with open(path) as f:
             self.assertEqual(f.read(), "keep")
+
+    def backlog_program(self):
+        program = os.path.join(self.folder, "backlog")
+        if not os.path.exists(program):
+            compile_podtap(program, "tests/test_backlog.c")
+        return program
+
+    def test_writer_through_a_stall_and_a_new_reader(self):
+        pipe, state = os.path.join(self.folder, "live"), os.path.join(self.folder, "state")
+        os.mkfifo(pipe)
+        process = subprocess.Popen([self.backlog_program(), "--live", state, pipe], stderr=subprocess.PIPE,
+                                   universal_newlines=True)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        for _ in range(2):  # The second time as after a restart of OwnTone
+            with open(pipe, "rb") as f:
+                self.read_frames(f, 1)
+                time.sleep(3)
+                self.read_frames(f, 1)  # What was in the pipe, and the skip
+                left, right = self.read_frames(f, 1)
+                began = time.monotonic()
+                self.read_frames(f, 1)
+                self.assertGreater(time.monotonic() - began, 0.6)  # Real time, no backlog
+            self.assertGreater(max(left), 8000)
+            self.assertEqual(list(left), [-s for s in right])
+            self.assertLess(max(abs(a - b) for a, b in zip(left, left[1:])), 520)
+        with open(state) as f:
+            now, sound, start = [int(n) for n in f.read().split()]
+        self.assertLessEqual(abs(time.time() - now), 2)
+        self.assertLessEqual(now - sound, 1)
+        self.assertLess(start, now)
+        process.kill()
+        self.assertIn("skipped", process.stderr.read())
+
+    def test_backlog_through_drift_and_stalls(self):
+        program = self.backlog_program()
+        result = subprocess.run([program], stdout=subprocess.PIPE, universal_newlines=True, timeout=120)
+        self.assertEqual(result.returncode, 0, "\n" + result.stdout)
 
     def test_wrong_arguments(self):
         result = subprocess.run([self.program], stderr=subprocess.PIPE, timeout=20)
