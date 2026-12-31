@@ -22,6 +22,7 @@ import unittest
 import wave
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from test_podtap import compile_podtap  # noqa: E402
 from test_pods import FAKES, REPO, SIX, Podpipe  # noqa: E402
 
 ENABLED = sys.platform == "darwin" and os.environ.get("PODPIPE_MAC_TEST") == "1"
@@ -33,7 +34,8 @@ SHOTS = os.environ.get("PODPIPE_SCREENSHOTS")
 
 @unittest.skipUnless(ENABLED, "changes this Mac's sound; see the top of the file")
 class BlackHole(unittest.TestCase):
-    """The real podtap with the real BlackHole."""
+    """podtap with the real BlackHole. It is built from the same source as the
+    installed one, plus a note of which clicks this Mac makes itself."""
 
     @classmethod
     def setUpClass(cls):
@@ -62,8 +64,13 @@ class BlackHole(unittest.TestCase):
 
         pipe = os.path.join(folder, "pipe")
         os.mkfifo(pipe)
-        cls.podtap = subprocess.Popen([PODTAP, "--device", UID, pipe], stdout=subprocess.PIPE,
-                                      universal_newlines=True)
+        watched = os.path.join(folder, "podtap")
+        compile_podtap(watched, "tests/podtap_watched.c")
+        cls.log = os.path.join(folder, "log")
+        log = open(cls.log, "w")
+        cls.addClassCleanup(log.close)
+        cls.podtap = subprocess.Popen([watched, "--device", UID, pipe], stdout=subprocess.PIPE,
+                                      stderr=log, universal_newlines=True)
         cls.addClassCleanup(cls.podtap.wait)
         cls.addClassCleanup(cls.podtap.kill)
         cls.pipe = open(pipe, "rb")
@@ -97,26 +104,34 @@ class BlackHole(unittest.TestCase):
             self.assertAlmostEqual(level, 1, delta=0.05, msg=value)
 
 
-    def seconds_with_clicks(self, seconds):
-        """In how many of these seconds is there a jump between neighbouring samples
-        larger than 540? This tone's own steepest is 514.
-
-        A few are not our doing: about once a minute GitHub's virtual Macs drop some
-        sound before podtap gets it. So the tests allow for some, but not for clicks
-        that keep coming. tests/test_backlog.c allows for none.
-        """
-        found = 0
+    def clicks(self, seconds):
+        """Jumps between neighbouring samples larger than 540, as (before, after).
+        This tone's own steepest is 514."""
+        found, last = [], None
         for _ in range(seconds):
             left = array.array("h", self.pipe.read(RATE * 4))[0::2]
-            found += max(abs(a - b) for a, b in zip(left, left[1:])) > 540
+            if last is not None:
+                left.insert(0, last)
+            found += [(a, b) for a, b in zip(left, left[1:]) if abs(a - b) > 540]
+            last = left[-1]
         return found
 
-    def test_later_a_steady_minute_without_regular_clicks(self):
+    def check_no_clicks_of_ours(self, seconds, what):
+        """Every click must have been there when Core Audio handed the sound over.
+        See tests/podtap_watched.c. The slider must be at the top."""
+        found = self.clicks(seconds)
+        with open(self.log) as f:
+            raw = {tuple(int(n) for n in line.split()[1:]) for line in f if line.startswith("RAW ")}
+        # Rounding can differ by 1 on each side
+        ours = [(a, b) for a, b in found
+                if not any((a + x, b + y) in raw for x in (-1, 0, 1) for y in (-1, 0, 1))]
+        print("\n%s: %d clicks from this Mac, %d of ours" % (what, len(found) - len(ours), len(ours)))
+        self.assertEqual(ours, [], what)
+
+    def test_later_a_steady_minute_without_clicks(self):
+        self.volume(1)
         self.peak(2)
-        found = self.seconds_with_clicks(60)
-        print("\nseconds with clicks in a steady minute: %d" % found)
-        # Dropping Core Audio's short buffers, as we once did, makes at least 5
-        self.assertLess(found, 4)
+        self.check_no_clicks_of_ours(60, "a steady minute")
 
     # The two after this are how the capture went silent for good on 2026-12-30, only
     # faster. See KEEPING UP in src/podtap.c. Their names keep all three after the test
@@ -139,9 +154,7 @@ class BlackHole(unittest.TestCase):
             self.assertGreater(self.peak(1), 1000, "silent after %d s" % seconds)
             # In step with real time again, not racing through or behind a backlog
             self.assertGreater(time.monotonic() - began, 0.5)
-            found = self.seconds_with_clicks(4)
-            print("\nafter a stall of %d s: clicks in %d of 4 seconds" % (seconds, found))
-            self.assertLess(found, 2)
+            self.check_no_clicks_of_ours(4, "after a stall of %d s" % seconds)
 
 
 @unittest.skipUnless(ENABLED, "replaces a running menu bar app; see the top of the file")
