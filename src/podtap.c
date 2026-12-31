@@ -407,7 +407,10 @@ static void *run_writer(void *unused)
 #define HOLD 6 // Buffers held back, 140 ms. See undo_slider()
 
 // Take a newly recorded buffer, and give back in out the one recorded HOLD buffers
-// ago, at its original level. Returns 0 while there is none yet.
+// ago, at its original level. Returns how many frames that is, 0 while there is
+// none yet. Buffers are not all full: when Core Audio converts from 48 to 44.1 kHz
+// it hands over a shorter one every 12 s or so. Losing it would be a click.
+// frames: in this buffer, at most BUFFER_FRAMES.
 // gain: what the device multiplies sound by at present, as far as we have heard.
 //
 // We cannot tell exactly which buffer the slider moved in. The news may come after
@@ -415,15 +418,17 @@ static void *run_writer(void *unused)
 // lower setting than was used would make a loud burst: up to 1500 times too loud.
 // So use the highest setting from well before this buffer to HOLD after it. The
 // worst that can happen is half a second slightly too quiet.
-static int undo_slider(const float *in, float gain, int16_t *out)
+static int undo_slider(const float *in, int frames, float gain, int16_t *out)
 {
-  enum { HISTORY = HOLD + NUM_BUFFERS + 4, SAMPLES = BUFFER_FRAMES * CHANNELS };
-  static float held[HOLD][SAMPLES], seen[HISTORY];
+  enum { HISTORY = HOLD + NUM_BUFFERS + 4 };
+  static float held[HOLD][BUFFER_FRAMES * CHANNELS], seen[HISTORY];
+  static int held_frames[HOLD]; // All 0 at first
   static unsigned count;
   static int doubtful, no_undo;
-  float *slot = held[count % HOLD];
+  int oldest = (int)(count % HOLD);
+  float *slot = held[oldest];
   float highest = 0, lowest = 1, peak = 0;
-  int ready = count >= HOLD;
+  int ready = held_frames[oldest];
 
   seen[count++ % HISTORY] = gain;
   for (int i = 0; i < HISTORY; i++)
@@ -431,7 +436,7 @@ static int undo_slider(const float *in, float gain, int16_t *out)
       highest = fmaxf(highest, seen[i]);
       lowest = fminf(lowest, seen[i]);
     }
-  for (int i = 0; ready && i < SAMPLES; i++)
+  for (int i = 0; i < ready * CHANNELS; i++)
     peak = fmaxf(peak, fabsf(slot[i]));
 
   // At 0 the device gives silence, so there is nothing to undo
@@ -452,9 +457,10 @@ static int undo_slider(const float *in, float gain, int16_t *out)
   else if (highest != lowest)
     doubtful = 0;
 
-  for (int i = 0; ready && i < SAMPLES; i++)
+  for (int i = 0; i < ready * CHANNELS; i++)
     out[i] = (int16_t)lrintf(fminf(fmaxf(slot[i] * undo * 32768, -32768), 32767));
-  memcpy(slot, in, sizeof(held[0]));
+  memcpy(slot, in, (size_t)frames * CHANNELS * sizeof(float));
+  held_frames[oldest] = frames;
   return ready;
 }
 
@@ -586,9 +592,9 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
       warned = 1;
     }
 
-  // Core Audio always fills the buffers; a short one could only be the last
-  if (count == BUFFER_FRAMES * CHANNELS && undo_slider(s, atomic_load(&device_gain), out))
-    backlog_add(out, BUFFER_FRAMES);
+  int ready = undo_slider(s, (int)(count / CHANNELS), atomic_load(&device_gain), out);
+  if (ready)
+    backlog_add(out, ready);
   AudioQueueEnqueueBuffer(queue, buf, 0, NULL);
 }
 

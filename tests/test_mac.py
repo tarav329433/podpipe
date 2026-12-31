@@ -43,7 +43,7 @@ class BlackHole(unittest.TestCase):
         subprocess.check_call(["SwitchAudioSource", "-t", "output", "-s", "BlackHole 2ch"])
         cls.addClassCleanup(subprocess.call, ["SwitchAudioSource", "-t", "output", "-s", before])
 
-        # 90 s of a 440 Hz tone at a quarter of full level
+        # 240 s of a 440 Hz tone at a quarter of full level
         cls.level = 8192
         path = os.path.join(folder, "tone.wav")
         one_second = array.array("h")
@@ -53,7 +53,7 @@ class BlackHole(unittest.TestCase):
             f.setnchannels(2)
             f.setsampwidth(2)
             f.setframerate(RATE)
-            f.writeframes(one_second.tobytes() * 90)
+            f.writeframes(one_second.tobytes() * 240)
         cls.volume(1)
         cls.addClassCleanup(cls.volume, 1)
         player = subprocess.Popen(["afplay", path])
@@ -97,14 +97,29 @@ class BlackHole(unittest.TestCase):
             self.assertAlmostEqual(level, 1, delta=0.05, msg=value)
 
 
-    def largest_step(self, seconds):
-        """The biggest jump between neighbouring samples: a click, if much over 514,
-        which is the steepest this tone gets by itself."""
-        left = array.array("h", self.pipe.read(int(seconds * RATE) * 4))[0::2]
-        return max(abs(a - b) for a, b in zip(left, left[1:]))
+    def seconds_with_clicks(self, seconds):
+        """In how many of these seconds is there a jump between neighbouring samples
+        larger than 540? This tone's own steepest is 514.
 
-    # The two below are how the capture went silent for good on 2026-12-30, only
-    # faster. See KEEPING UP in src/podtap.c. Their names keep them after the test
+        A few are not our doing: about once a minute GitHub's virtual Macs drop some
+        sound before podtap gets it. So the tests allow for some, but not for clicks
+        that keep coming. tests/test_backlog.c allows for none.
+        """
+        found = 0
+        for _ in range(seconds):
+            left = array.array("h", self.pipe.read(RATE * 4))[0::2]
+            found += max(abs(a - b) for a, b in zip(left, left[1:])) > 540
+        return found
+
+    def test_later_a_steady_minute_without_regular_clicks(self):
+        self.peak(2)
+        found = self.seconds_with_clicks(60)
+        print("\nseconds with clicks in a steady minute: %d" % found)
+        # Dropping Core Audio's short buffers, as we once did, makes at least 5
+        self.assertLess(found, 4)
+
+    # The two after this are how the capture went silent for good on 2026-12-30, only
+    # faster. See KEEPING UP in src/podtap.c. Their names keep all three after the test
     # above, which counts podtap's lines from the start.
 
     def test_later_a_slow_reader(self):
@@ -124,9 +139,9 @@ class BlackHole(unittest.TestCase):
             self.assertGreater(self.peak(1), 1000, "silent after %d s" % seconds)
             # In step with real time again, not racing through or behind a backlog
             self.assertGreater(time.monotonic() - began, 0.5)
-            step = self.largest_step(1)
-            print("\nafter a stall of %d s: largest step %d" % (seconds, step))
-            self.assertLess(step, 1000)
+            found = self.seconds_with_clicks(4)
+            print("\nafter a stall of %d s: clicks in %d of 4 seconds" % (seconds, found))
+            self.assertLess(found, 2)
 
 
 @unittest.skipUnless(ENABLED, "replaces a running menu bar app; see the top of the file")

@@ -97,7 +97,7 @@ static double slide(float level, float from, float to, int late, int works, doub
       for (int i = 0; i < BUFFER_FRAMES * CHANNELS; i++)
         in[i] = level * used * (float)sin(2 * M_PI * 440 * (i / CHANNELS) / RATE);
       *end = 0;
-      if (undo_slider(in, heard, out))
+      if (undo_slider(in, BUFFER_FRAMES, heard, out))
         for (int i = 0; i < BUFFER_FRAMES * CHANNELS; i++)
           *end = fmax(*end, abs(out[i]) / 32768.0 / level);
       if (n >= -20)
@@ -125,6 +125,33 @@ static void test_slider(void)
   expect(fabs(end - 1) < 0.02, "News 0.7 s late: level afterwards", end);
   worst = slide(0.25f, 0.004f, 0.004f, 0, 0, &end); // Last: it is remembered
   expect(worst < 1.05 && fabs(end - 1) < 0.02, "A device that does not lower sound: loudest", worst);
+}
+
+// Buffers of any length must come out as one unbroken tone
+static void test_uneven_buffers(void)
+{
+  static float in[BUFFER_FRAMES * CHANNELS];
+  static int16_t out[BUFFER_FRAMES * CHANNELS];
+  long given = 0, got = 0;
+  int previous = 0, jump = 0, held[HOLD] = { 0 }, frames;
+  for (int n = 0; n < 5000; n++)
+    {
+      frames = n % 7 == 3 ? BUFFER_FRAMES - 200 : n % 11 == 5 ? 1 : BUFFER_FRAMES;
+      for (int i = 0; i < frames; i++, given++)
+        in[2 * i] = in[2 * i + 1] = 0.25f * (float)sin(2 * M_PI * 440 * (double)(given % RATE) / RATE);
+      held[n % HOLD] = frames;
+      int ready = undo_slider(in, frames, 1, out);
+      for (int i = 0; i < ready; i++, got++)
+        {
+          if (got > 0 && abs(out[2 * i] - previous) > jump)
+            jump = abs(out[2 * i] - previous);
+          previous = out[2 * i];
+        }
+    }
+  for (int i = 0; i < HOLD; i++)
+    given -= held[i];
+  expect(jump <= 520, "Buffers of uneven length: biggest jump", jump);
+  expect(got == given, "  frames lost", (double)(given - got));
 }
 
 static void live(const char *state, const char *fifo)
@@ -182,6 +209,7 @@ int main(int argc, char **argv)
   most = run(60, 0.15);
   expect(most < 0.6, "A reader at 85% of real speed: most waiting, s", most);
   expect(biggest_mismatch <= 1, "Left and right were never mixed up", biggest_mismatch);
+  test_uneven_buffers();
   test_slider();
   return failures != 0;
 }
