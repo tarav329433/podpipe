@@ -241,6 +241,18 @@ static void say(const char *format, ...)
   fprintf(stderr, "%s podtap: %s\n", when, text);
 }
 
+struct stage { const char *name; int before; long n, clicks; };
+static void watch(struct stage *s, const int16_t *b, int frames)
+{
+  for (int i = 0; i < frames; i++, s->n++)
+    {
+      int v = b[2 * i];
+      if (s->n && abs(v - s->before) > 540 && ++s->clicks <= 40)
+        fprintf(stderr, "STAGE %s click at frame %ld (%.3f s), i=%d, %d -> %d, waiting %d\n", s->name, s->n,
+                (double)s->n / RATE, i, s->before, v, -1);
+      s->before = v;
+    }
+}
 static pthread_mutex_t backlog_lock = PTHREAD_MUTEX_INITIALIZER; // For all below
 static pthread_cond_t backlog_grew = PTHREAD_COND_INITIALIZER;
 static int16_t backlog[BACKLOG_SIZE * CHANNELS]; // A ring
@@ -391,6 +403,8 @@ static void *run_writer(void *unused)
       while (!next_block(out))
         pthread_cond_wait(&backlog_grew, &backlog_lock);
       pthread_mutex_unlock(&backlog_lock);
+      static struct stage c = { "3-before-pipe", 0, 0, 0 };
+      watch(&c, out, BLOCK);
       put(out, sizeof(out));
       note_state(out);
       log_skips();
@@ -604,7 +618,16 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
 
   // Core Audio always fills the buffers; a short one could only be the last
   if (count == BUFFER_FRAMES * CHANNELS && undo_slider(s, atomic_load(&device_gain), out))
-    backlog_add(out, BUFFER_FRAMES);
+    {
+      static struct stage b = { "2-after-undo", 0, 0, 0 };
+      watch(&b, out, BUFFER_FRAMES);
+      backlog_add(out, BUFFER_FRAMES);
+    }
+  static int16_t rawi[BUFFER_FRAMES * CHANNELS];
+  for (UInt32 i = 0; i < count; i++)
+    rawi[i] = (int16_t)(s[i] * 32767);
+  static struct stage a = { "1-raw", 0, 0, 0 };
+  watch(&a, rawi, (int)count / CHANNELS);
   AudioQueueEnqueueBuffer(queue, buf, 0, NULL);
 }
 
