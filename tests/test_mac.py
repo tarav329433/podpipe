@@ -53,7 +53,7 @@ class BlackHole(unittest.TestCase):
             f.setnchannels(2)
             f.setsampwidth(2)
             f.setframerate(RATE)
-            f.writeframes(one_second.tobytes() * 90)
+            f.writeframes(one_second.tobytes() * 400)
         cls.volume(1)
         cls.addClassCleanup(cls.volume, 1)
         player = subprocess.Popen(["afplay", path])

@@ -304,6 +304,7 @@ static int next_block(int16_t *out)
 
   if (waiting > LATE)
     {
+      say("SKIP with %d waiting", waiting);
       int skip = waiting - RECENT;
       backlog_drop(skip);
       backlog_lost += skip;
@@ -574,7 +575,11 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
   const float *s = buf->mAudioData;
   UInt32 count = buf->mAudioDataByteSize / sizeof(float);
 
-  (void)user; (void)ts; (void)npackets; (void)desc;
+  (void)user; (void)npackets; (void)desc;
+  static double expected;
+  if (expected && ts->mSampleTime != expected)
+    say("GAP: Core Audio's time jumped by %.0f frames", ts->mSampleTime - expected);
+  expected = ts->mSampleTime + count / CHANNELS;
 
   for (UInt32 i = 0; i < count && !heard; i++)
     heard = s[i] != 0;
