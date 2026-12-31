@@ -97,6 +97,21 @@ class BlackHole(unittest.TestCase):
             self.assertAlmostEqual(level, 1, delta=0.05, msg=value)
 
 
+    def test_sound_is_still_there_after_a_slow_reader(self):
+        """A reader slower than real time is what clock drift comes to, only faster.
+
+        Before late() in podtap.c, sound turned into silence for good after about
+        10 s of this. Seen for real after 7.5 hours of sending.
+        """
+        self.peak(2)
+        began, taken = time.monotonic(), 0
+        while time.monotonic() - began < 20:
+            self.peak(0.1)
+            taken += 0.1
+            time.sleep(max(0, began + taken / 0.85 - time.monotonic()))
+        self.assertGreater(self.peak(1), 1000)
+
+
 @unittest.skipUnless(ENABLED, "replaces a running menu bar app; see the top of the file")
 class MenuBarApp(unittest.TestCase):
     def setUp(self):

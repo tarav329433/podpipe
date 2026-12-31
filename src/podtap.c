@@ -33,6 +33,14 @@
  *   sets the pace. If it pauses, the capture stalls and Core Audio discards
  *   input. If it closes the pipe, put() waits for it to be opened again.
  *
+ * FALLING BEHIND
+ *
+ *   BlackHole and OwnTone each keep time with their own clock. Measured on one
+ *   Mac, OwnTone took about 0.01% less than BlackHole gave: 0.35 s every hour.
+ *   The difference collects here, and Core Audio keeps only the last second or so.
+ *   A capture that falls behind that gets silence from then on, with no error, and
+ *   never catches up by itself. So late() skips the backlog while it is still small.
+ *
  * THE VOLUME SLIDER
  *
  *   While BlackHole is the Mac's output, the volume keys and slider are its. It
@@ -192,12 +200,19 @@ static void run_tone(void)
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
 #include <stdatomic.h>
 
 // About 23 ms per buffer and 0.37 s in total: room to ride out a short stall
 // in the pipe without losing input
 #define NUM_BUFFERS 16
 #define BUFFER_FRAMES 1024
+
+// See FALLING BEHIND. Start skipping when a buffer was recorded this many seconds
+// ago, and stop when one is recent again. LATE must stay well under 1 s, which is
+// about when Core Audio has thrown the sound away
+#define LATE 0.5
+#define RECENT 0.1
 
 // Exit on any Core Audio error. "what" names the step for the log
 static void check(OSStatus err, const char *what)
@@ -307,6 +322,24 @@ static float undo_gain(void)
   return highest > 0 ? 1 / highest : 1;
 }
 
+// True if this buffer should be thrown away to catch up. ts: when it was recorded.
+// Skipped buffers do not go through the slow pipe, so catching up takes a moment
+// and costs about half a second of sound.
+static int late(const AudioTimeStamp *ts)
+{
+  static int skipping;
+  static mach_timebase_info_data_t base;
+  uint64_t now = mach_absolute_time();
+
+  if (!(ts->mFlags & kAudioTimeStampHostTimeValid) || ts->mHostTime > now)
+    return 0;
+  if (base.denom == 0)
+    mach_timebase_info(&base);
+  double age = (double)(now - ts->mHostTime) * base.numer / base.denom / 1e9;
+  skipping = age > (skipping ? RECENT : LATE);
+  return skipping;
+}
+
 // Called by Core Audio on its own thread each time a buffer is full. It sends
 // the audio on and gives the buffer back to the queue. The signature is fixed
 // by AudioQueueNewInput, hence the unused parameters.
@@ -324,7 +357,7 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
   UInt32 count = buf->mAudioDataByteSize / sizeof(float);
   float undo = undo_gain(), peak = 0;
 
-  (void)user; (void)ts; (void)npackets; (void)desc;
+  (void)user; (void)npackets; (void)desc;
 
   for (UInt32 i = 0; i < count && !heard; i++)
     heard = s[i] != 0;
@@ -350,7 +383,8 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
   for (UInt32 i = 0; i < count; i++)
     out[i] = (int16_t)lrintf(fminf(fmaxf(s[i] * undo * 32768, -32768), 32767));
 
-  put(out, count * sizeof(int16_t));
+  if (!late(ts))
+    put(out, count * sizeof(int16_t));
   AudioQueueEnqueueBuffer(queue, buf, 0, NULL);
 }
 
