@@ -99,6 +99,8 @@ Don't run the sound checks on someone's speakers without their say-so.
 - On GitHub's Mac, with stand-in speakers: the menu bar app, login, SSH and the
   volume slider.
 - On a Mac with HomePods, the menu bar toggle has connected and started playing.
+- On 2026-12-30, after 7.5 hours of sending, the capture fell silent for good. The cause and the
+  fix are under FALLING BEHIND in `src/podtap.c`. Not yet tested: the fix over a whole day.
 - Not yet tested: the rest of those with real HomePods, and what happens when the Mac
   sleeps or changes network while sending.
 - The simulated speakers use AirPlay 1. HomePods use AirPlay 2, so no automated
