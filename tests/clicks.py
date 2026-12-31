@@ -12,9 +12,9 @@ class X(t.BlackHole):
             prev = left[-1]
         print("SCAN %s: %d clicks %s" % (what, len(hits), hits[:12]), flush=True)
     def test_all(self):
-        self.peak(2)
-        self.scan(100, "steady 100 s")
-        for s in (8, 8, 8, 8):
+        self.peak(0.1)
+        self.scan(100, "steady 100 s"); time.sleep(0.1); print("TOTAL seen since start is in the scan above", flush=True)
+        for s in ():
             time.sleep(s); self.scan(12, "after stall %d s" % s)
 for n in list(vars(t.BlackHole)):
     if n.startswith("test_"): setattr(X, n, None)

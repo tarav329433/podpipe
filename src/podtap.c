@@ -580,6 +580,17 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
   if (expected && ts->mSampleTime != expected)
     say("GAP: Core Audio's time jumped by %.0f frames", ts->mSampleTime - expected);
   expected = ts->mSampleTime + count / CHANNELS;
+  // Clicks in what Core Audio hands us, before anything here touches it
+  static float before; static long raw, at;
+  for (UInt32 i = 0; i < count; i += CHANNELS, at++)
+    {
+      if (at && fabsf(s[i] - before) > 540.0f / 32768)
+        raw++;
+      before = s[i];
+    }
+  static long told; static int n;
+  if (++n % 215 == 0 && raw != told)
+    { say("RAW: %ld clicks so far, by %.0f s", raw, (double)at / RATE); told = raw; }
 
   for (UInt32 i = 0; i < count && !heard; i++)
     heard = s[i] != 0;
