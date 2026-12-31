@@ -81,7 +81,7 @@ static double run(double seconds, double slower)
   return (double)most / RATE;
 }
 
-static int live(const char *state, const char *fifo)
+static void live(const char *state, const char *fifo)
 {
   pthread_t writer;
   signal(SIGPIPE, SIG_IGN);
@@ -103,7 +103,7 @@ static int live(const char *state, const char *fifo)
 int main(int argc, char **argv)
 {
   if (argc == 4 && strcmp(argv[1], "--live") == 0)
-    return live(argv[2], argv[3]);
+    live(argv[2], argv[3]); // Never returns
 
   double most = run(8 * 3600, 0.0001);
   expect(most < 0.2, "8 h at the measured drift: most waiting, s", most);
