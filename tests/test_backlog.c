@@ -1,5 +1,6 @@
 /*
- * Tests of the backlog in src/podtap.c (see KEEPING UP there), without a Mac and
+ * Tests of the backlog and of undoing the volume slider in src/podtap.c (see
+ * KEEPING UP and THE VOLUME SLIDER there), without a Mac and
  * without waiting: time is counted, not passed, so hours take seconds.
  *
  * tests/test_podtap.py compiles and runs this. It exits 0 if all is well, and
@@ -81,6 +82,51 @@ static double run(double seconds, double slower)
   return (double)most / RATE;
 }
 
+// Play a steady tone, quiet or loud, through a device whose slider moves from one
+// gain to another. The news of the move reaches us "late" buffers after the sound.
+// works: whether this device lowers the sound at all. Returns the loudest that came
+// out during the move, relative to the original, and in *end the level afterwards.
+static double slide(float level, float from, float to, int late, int works, double *end)
+{
+  static float in[BUFFER_FRAMES * CHANNELS];
+  static int16_t out[BUFFER_FRAMES * CHANNELS];
+  double loudest = 0;
+  for (int n = -100; n < 200; n++) // It moves at 0
+    {
+      float used = works ? (n < 0 ? from : to) : 1, heard = n < late ? from : to;
+      for (int i = 0; i < BUFFER_FRAMES * CHANNELS; i++)
+        in[i] = level * used * (float)sin(2 * M_PI * 440 * (i / CHANNELS) / RATE);
+      *end = 0;
+      if (undo_slider(in, heard, out))
+        for (int i = 0; i < BUFFER_FRAMES * CHANNELS; i++)
+          *end = fmax(*end, abs(out[i]) / 32768.0 / level);
+      if (n >= -20)
+        loudest = fmax(loudest, *end);
+    }
+  return loudest;
+}
+
+static void test_slider(void)
+{
+  // 0.004 is the slider at a quarter, 0.5 at nine tenths
+  static const float gains[] = { 0.001f, 0.004f, 0.5f, 1 };
+  double worst = 0, off = 0, end;
+  for (int a = 0; a < 4; a++)
+    for (int b = 0; b < 4; b++)
+      for (int late = 0; late <= HOLD; late++)
+        for (int quiet = 0; quiet < 2; quiet++)
+          {
+            worst = fmax(worst, slide(quiet ? 0.01f : 0.25f, gains[a], gains[b], late, 1, &end));
+            off = fmax(off, fabs(end - 1));
+          }
+  expect(worst < 1.05, "Slider moves, news up to 140 ms late: loudest, x original", worst);
+  expect(off < 0.02, "  level afterwards, off by", off);
+  slide(0.25f, 0.004f, 0.5f, 30, 1, &end); // Later than we allow for
+  expect(fabs(end - 1) < 0.02, "News 0.7 s late: level afterwards", end);
+  worst = slide(0.25f, 0.004f, 0.004f, 0, 0, &end); // Last: it is remembered
+  expect(worst < 1.05 && fabs(end - 1) < 0.02, "A device that does not lower sound: loudest", worst);
+}
+
 static void live(const char *state, const char *fifo)
 {
   pthread_t writer;
@@ -136,5 +182,6 @@ int main(int argc, char **argv)
   most = run(60, 0.15);
   expect(most < 0.6, "A reader at 85% of real speed: most waiting, s", most);
   expect(biggest_mismatch <= 1, "Left and right were never mixed up", biggest_mismatch);
+  test_slider();
   return failures != 0;
 }

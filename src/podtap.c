@@ -397,6 +397,67 @@ static void *run_writer(void *unused)
   return NULL;
 }
 
+// --- Undoing the volume slider -----------------------------------------------
+// See THE VOLUME SLIDER at the top. Also tested by tests/test_backlog.c.
+
+// About 23 ms per buffer and 0.37 s in total. on_input() returns at once, so this
+// is only for moments when the Mac is too busy to run it
+#define NUM_BUFFERS 16
+#define BUFFER_FRAMES 1024
+#define HOLD 6 // Buffers held back, 140 ms. See undo_slider()
+
+// Take a newly recorded buffer, and give back in out the one recorded HOLD buffers
+// ago, at its original level. Returns 0 while there is none yet.
+// gain: what the device multiplies sound by at present, as far as we have heard.
+//
+// We cannot tell exactly which buffer the slider moved in. The news may come after
+// the sound it applies to, and sound may have waited before it got here. Undoing a
+// lower setting than was used would make a loud burst: up to 1500 times too loud.
+// So use the highest setting from well before this buffer to HOLD after it. The
+// worst that can happen is half a second slightly too quiet.
+static int undo_slider(const float *in, float gain, int16_t *out)
+{
+  enum { HISTORY = HOLD + NUM_BUFFERS + 4, SAMPLES = BUFFER_FRAMES * CHANNELS };
+  static float held[HOLD][SAMPLES], seen[HISTORY];
+  static unsigned count;
+  static int doubtful, no_undo;
+  float *slot = held[count % HOLD];
+  float highest = 0, lowest = 1, peak = 0;
+  int ready = count >= HOLD;
+
+  seen[count++ % HISTORY] = gain;
+  for (int i = 0; i < HISTORY; i++)
+    {
+      highest = fmaxf(highest, seen[i]);
+      lowest = fminf(lowest, seen[i]);
+    }
+  for (int i = 0; ready && i < SAMPLES; i++)
+    peak = fmaxf(peak, fabsf(slot[i]));
+
+  // At 0 the device gives silence, so there is nothing to undo
+  float undo = highest > 0 && !no_undo ? 1 / highest : 1;
+  if (peak * undo > 2)
+    {
+      // Full scale is 1, so the device did not lower this sound as we believed.
+      // Never blast. If it goes on for a second with the slider at rest, it does
+      // not lower sound at all: another BlackHole version, perhaps
+      undo = 1;
+      doubtful = highest == lowest ? doubtful + 1 : 0;
+      if (doubtful > RATE / BUFFER_FRAMES)
+        {
+          say("the volume slider does not change the captured sound; leaving it as it is.");
+          no_undo = 1;
+        }
+    }
+  else if (highest != lowest)
+    doubtful = 0;
+
+  for (int i = 0; ready && i < SAMPLES; i++)
+    out[i] = (int16_t)lrintf(fminf(fmaxf(slot[i] * undo * 32768, -32768), 32767));
+  memcpy(slot, in, sizeof(held[0]));
+  return ready;
+}
+
 #endif
 
 // --- Capture (macOS only) ---------------------------------------------------
@@ -407,11 +468,6 @@ static void *run_writer(void *unused)
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
-
-// About 23 ms per buffer and 0.37 s in total. on_input() returns at once, so this
-// is only for moments when the Mac is too busy to run it
-#define NUM_BUFFERS 16
-#define BUFFER_FRAMES 1024
 
 // Exit on any Core Audio error. "what" names the step for the log
 static void check(OSStatus err, const char *what)
@@ -502,25 +558,6 @@ static int volume_command(const char *uid, const char *value)
   return 1;
 }
 
-// How much to multiply captured sound by to undo the slider.
-//
-// The slider may have moved after this sound passed through the device. Undoing
-// a lower setting than the one that was used would make a loud burst, so use the
-// highest setting seen in longer than sound can wait in our buffers. The worst
-// that can happen is half a second slightly too quiet.
-static float undo_gain(void)
-{
-  enum { HISTORY = NUM_BUFFERS + 4 }; // One entry per buffer
-  static float seen[HISTORY];
-  static unsigned next;
-  float highest = 0;
-
-  seen[next++ % HISTORY] = atomic_load(&device_gain);
-  for (int i = 0; i < HISTORY; i++)
-    highest = fmaxf(highest, seen[i]);
-  return highest > 0 ? 1 / highest : 1;
-}
-
 // Called by Core Audio on its own thread each time a buffer is full. It adds the
 // sound to the backlog and gives the buffer back to the queue. It must not wait
 // for anything: see KEEPING UP. The signature is fixed
@@ -533,11 +570,9 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
   // with no error, which looks exactly like a working capture
   static UInt64 frames;
   static int warned, heard; // heard: any non-zero sample seen so far
-  static int no_undo;
   static int16_t out[BUFFER_FRAMES * CHANNELS];
   const float *s = buf->mAudioData;
   UInt32 count = buf->mAudioDataByteSize / sizeof(float);
-  float undo = undo_gain(), peak = 0;
 
   (void)user; (void)ts; (void)npackets; (void)desc;
 
@@ -551,21 +586,9 @@ static void on_input(void *user, AudioQueueRef queue, AudioQueueBufferRef buf,
       warned = 1;
     }
 
-  for (UInt32 i = 0; i < count; i++)
-    peak = fmaxf(peak, fabsf(s[i]));
-  // Full scale is 1. Far beyond it means the device did not lower the sound, so
-  // there was nothing to undo: another BlackHole version, perhaps. Never blast
-  if (!no_undo && peak * undo > 2)
-    {
-      say("the volume slider does not change the captured sound; leaving it as it is.");
-      no_undo = 1;
-    }
-  if (no_undo)
-    undo = 1;
-  for (UInt32 i = 0; i < count; i++)
-    out[i] = (int16_t)lrintf(fminf(fmaxf(s[i] * undo * 32768, -32768), 32767));
-
-  backlog_add(out, (int)(count / CHANNELS));
+  // Core Audio always fills the buffers; a short one could only be the last
+  if (count == BUFFER_FRAMES * CHANNELS && undo_slider(s, atomic_load(&device_gain), out))
+    backlog_add(out, BUFFER_FRAMES);
   AudioQueueEnqueueBuffer(queue, buf, 0, NULL);
 }
 
